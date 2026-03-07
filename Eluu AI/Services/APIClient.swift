@@ -1,0 +1,136 @@
+import Foundation
+
+enum APIError: LocalizedError {
+    case unauthorized       // 401 — Firebase token expired
+    case rateLimited        // 429
+    case validationFailed(String)  // 422
+    case serverError(Int)   // 5xx
+    case networkError(Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .unauthorized: return "Authentication expired. Please sign in again."
+        case .rateLimited: return "Too many requests. Will retry shortly."
+        case .validationFailed(let msg): return "Validation error: \(msg)"
+        case .serverError(let code): return "Server error (\(code))"
+        case .networkError(let err): return "Network error: \(err.localizedDescription)"
+        }
+    }
+
+    var isTransient: Bool {
+        switch self {
+        case .rateLimited, .serverError, .networkError: return true
+        case .unauthorized, .validationFailed: return false
+        }
+    }
+}
+
+struct DepositRequest: Encodable {
+    let accessToken: String
+    let refreshToken: String
+    let expiresAt: Int64
+    let email: String?
+}
+
+struct APIResponse<T: Decodable>: Decodable {
+    let data: T
+}
+
+struct DepositResult: Decodable {
+    let success: Bool
+}
+
+struct ConnectionStatus: Decodable {
+    let connected: Bool
+    let claudeEmail: String?
+    let sharedWithTeam: Bool?
+    let serverRefreshEnabled: Bool?
+    let tokenExpiresAt: String?
+    let lastRefreshedAt: String?
+}
+
+final class APIClient {
+    static let shared = APIClient()
+
+    private var baseURL: String {
+        EnvironmentManager.shared.apiBaseURL
+    }
+
+    private let session: URLSession
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        self.session = URLSession(configuration: config)
+        self.encoder = JSONEncoder()
+        self.decoder = JSONDecoder()
+    }
+
+    /// Deposit Claude Code tokens to the API.
+    func deposit(
+        accessToken: String,
+        refreshToken: String,
+        expiresAt: Int64,
+        email: String?,
+        firebaseToken: String
+    ) async throws {
+        let body = DepositRequest(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            expiresAt: expiresAt,
+            email: email
+        )
+
+        var request = URLRequest(url: URL(string: "\(baseURL)/api/users/me/claude-oauth/deposit")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(firebaseToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try encoder.encode(body)
+
+        let (data, response) = try await performRequest(request)
+        let httpResponse = response as! HTTPURLResponse
+
+        switch httpResponse.statusCode {
+        case 200...299:
+            return
+        case 401:
+            throw APIError.unauthorized
+        case 422:
+            let errorMsg = String(data: data, encoding: .utf8) ?? "Unknown"
+            throw APIError.validationFailed(errorMsg)
+        case 429:
+            throw APIError.rateLimited
+        default:
+            throw APIError.serverError(httpResponse.statusCode)
+        }
+    }
+
+    /// Get connection status from the API.
+    func getStatus(firebaseToken: String) async throws -> ConnectionStatus {
+        var request = URLRequest(url: URL(string: "\(baseURL)/api/users/me/claude-oauth/status")!)
+        request.setValue("Bearer \(firebaseToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await performRequest(request)
+        let httpResponse = response as! HTTPURLResponse
+
+        switch httpResponse.statusCode {
+        case 200...299:
+            let apiResponse = try decoder.decode(APIResponse<ConnectionStatus>.self, from: data)
+            return apiResponse.data
+        case 401:
+            throw APIError.unauthorized
+        default:
+            throw APIError.serverError(httpResponse.statusCode)
+        }
+    }
+
+    private func performRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: request)
+        } catch {
+            throw APIError.networkError(error)
+        }
+    }
+}
