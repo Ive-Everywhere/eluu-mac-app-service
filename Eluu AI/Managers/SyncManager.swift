@@ -35,11 +35,11 @@ final class SyncManager {
         syncTask = nil
     }
 
-    /// Perform a single sync: read Keychain -> deposit to API.
+    /// Perform a single sync using a status-first flow.
     func performSync(viewModel: AppViewModel) async {
         logger.info("Starting sync cycle")
 
-        // 1. Read Firebase token
+        // 1. Read Eluu credentials (Firebase token)
         let eluuCreds: EluuCredentials
         do {
             eluuCreds = try KeychainManager.shared.readEluuCredentials()
@@ -50,39 +50,79 @@ final class SyncManager {
             return
         }
 
-        // 2. Read Claude Code credentials
+        // 2. GET /status to determine server state
+        let status: ConnectionStatus?
+        do {
+            status = try await APIClient.shared.getStatus(firebaseToken: eluuCreds.firebaseToken)
+        } catch let error as APIError {
+            switch error {
+            case .unauthorized:
+                logger.warning("Firebase token unauthorized during status check, clearing credentials")
+                KeychainManager.shared.deleteEluuCredentials()
+                viewModel.state = .authError
+                stopSyncing()
+                return
+            default:
+                logger.warning("Status check failed: \(error.localizedDescription), proceeding with normal flow")
+                status = nil
+            }
+        } catch {
+            logger.warning("Status check failed: \(error.localizedDescription), proceeding with normal flow")
+            status = nil
+        }
+
+        // 3. Branch based on status
+        if let status = status, status.serverRefreshEnabled == true, status.isActive == true {
+            // Server is actively managing tokens — no deposit or keychain read needed
+            logger.info("Server is managing tokens, no local action needed")
+            consecutiveFailures = 0
+            viewModel.state = .serverManaged(email: status.claudeEmail)
+            return
+        }
+
+        if let status = status, status.needsRecovery == true {
+            // RECOVERY flow
+            await performRecoveryFlow(viewModel: viewModel, eluuCreds: eluuCreds, status: status)
+            return
+        }
+
+        // NORMAL flow
+        await performNormalFlow(viewModel: viewModel, eluuCreds: eluuCreds, status: status)
+    }
+
+    // MARK: - Normal Flow
+
+    private func performNormalFlow(viewModel: AppViewModel, eluuCreds: EluuCredentials, status: ConnectionStatus?) async {
+        // Read Claude Code credentials from Keychain
         let claudeCreds: ClaudeOAuthData
         do {
             claudeCreds = try KeychainManager.shared.readClaudeCodeCredentials()
-        } catch KeychainError.accessDenied {
-            logger.warning("Keychain access denied for Claude Code credentials")
-            viewModel.state = .keychainDenied
-            return
         } catch {
             logger.warning("No Claude Code credentials found: \(error.localizedDescription)")
             viewModel.state = .noClaudeCode
             return
         }
 
-        // 3. Check if token is expired
+        // Check if token is expired
         if claudeCreds.isExpired {
             logger.info("Claude token expired at \(claudeCreds.expiresAtDate)")
             viewModel.state = .tokenExpired
             return
         }
 
-        // 4. Skip deposit if expiresAt hasn't changed
+        // Skip deposit if expiresAt hasn't changed (optimization)
         if claudeCreds.expiresAt == lastDepositedExpiresAt {
             logger.debug("Token unchanged, skipping deposit")
             viewModel.state = .connected(
-                email: eluuCreds.email,
+                email: status?.claudeEmail ?? eluuCreds.email,
+                subscription: claudeCreds.subscriptionType,
                 expiresAt: claudeCreds.expiresAtDate,
                 lastSynced: lastSyncedAt ?? Date()
             )
             return
         }
 
-        // 5. Deposit
+        // Deposit credentials to API
         logger.info("Depositing credentials to API")
         viewModel.state = .syncing
 
@@ -101,44 +141,90 @@ final class SyncManager {
             consecutiveFailures = 0
 
             viewModel.state = .connected(
-                email: eluuCreds.email,
+                email: status?.claudeEmail ?? eluuCreds.email,
+                subscription: claudeCreds.subscriptionType,
                 expiresAt: claudeCreds.expiresAtDate,
                 lastSynced: Date()
             )
-
-            // Fetch status to check if server refresh is enabled
-            if let status = try? await APIClient.shared.getStatus(firebaseToken: eluuCreds.firebaseToken) {
-                viewModel.serverRefreshEnabled = status.serverRefreshEnabled ?? false
-            }
-        } catch let error as APIError {
-            logger.error("API error during deposit: \(error.localizedDescription)")
-            switch error {
-            case .unauthorized:
-                logger.warning("Firebase token unauthorized, clearing credentials")
-                KeychainManager.shared.deleteEluuCredentials()
-                viewModel.state = .authError
-                stopSyncing()
-            case .rateLimited:
-                // Restore previous connected state if we had a successful sync before,
-                // otherwise show network error so UI isn't stuck on "Syncing..."
-                if let lastSynced = lastSyncedAt {
-                    let email = try? KeychainManager.shared.readEluuCredentials().email
-                    viewModel.state = .connected(
-                        email: email,
-                        expiresAt: claudeCreds.expiresAtDate,
-                        lastSynced: lastSynced
-                    )
-                } else {
-                    viewModel.state = .networkError(failureCount: 1)
-                }
-            default:
-                consecutiveFailures += 1
-                logger.warning("Deposit failed (\(self.consecutiveFailures) consecutive): \(error.localizedDescription)")
-                viewModel.state = .networkError(failureCount: consecutiveFailures)
+        } catch APIError.serverRefreshActive {
+            // Server took over between status check and deposit
+            logger.info("Server refresh became active during deposit, switching to managed state")
+            viewModel.state = .serverManaged(email: nil)
+        } catch APIError.unauthorized {
+            logger.warning("Firebase token unauthorized during deposit, clearing credentials")
+            KeychainManager.shared.deleteEluuCredentials()
+            viewModel.state = .authError
+            stopSyncing()
+        } catch APIError.rateLimited {
+            // Restore previous connected state if we had a successful sync before
+            if let lastSynced = lastSyncedAt {
+                viewModel.state = .connected(
+                    email: status?.claudeEmail ?? eluuCreds.email,
+                    subscription: claudeCreds.subscriptionType,
+                    expiresAt: claudeCreds.expiresAtDate,
+                    lastSynced: lastSynced
+                )
+            } else {
+                viewModel.state = .networkError(failureCount: 1)
             }
         } catch {
             consecutiveFailures += 1
-            logger.error("Unexpected error during deposit (\(self.consecutiveFailures) consecutive): \(error.localizedDescription)")
+            logger.error("Deposit failed (\(self.consecutiveFailures) consecutive): \(error.localizedDescription)")
+            viewModel.state = .networkError(failureCount: consecutiveFailures)
+        }
+    }
+
+    // MARK: - Recovery Flow
+
+    private func performRecoveryFlow(viewModel: AppViewModel, eluuCreds: EluuCredentials, status: ConnectionStatus) async {
+        logger.info("Server needs recovery, attempting to deposit fresh credentials")
+
+        // Read Claude Code credentials from Keychain
+        let claudeCreds: ClaudeOAuthData
+        do {
+            claudeCreds = try KeychainManager.shared.readClaudeCodeCredentials()
+        } catch {
+            logger.warning("No Claude Code credentials for recovery: \(error.localizedDescription)")
+            viewModel.state = .serverNeedsRecovery(email: status.claudeEmail)
+            return
+        }
+
+        // Deposit for recovery (skip expiry check — server needs fresh tokens regardless)
+        viewModel.state = .syncing
+
+        do {
+            try await APIClient.shared.deposit(
+                accessToken: claudeCreds.accessToken,
+                refreshToken: claudeCreds.refreshToken,
+                expiresAt: claudeCreds.expiresAt,
+                email: eluuCreds.email,
+                firebaseToken: eluuCreds.firebaseToken
+            )
+
+            logger.info("Recovery deposit successful")
+            consecutiveFailures = 0
+            lastSyncedAt = Date()
+
+            // After recovery deposit, check status again to see if server recovered
+            if let updatedStatus = try? await APIClient.shared.getStatus(firebaseToken: eluuCreds.firebaseToken),
+               updatedStatus.serverRefreshEnabled == true, updatedStatus.isActive == true {
+                viewModel.state = .serverManaged(email: updatedStatus.claudeEmail)
+            } else {
+                // Server didn't fully recover yet
+                viewModel.state = .serverNeedsRecovery(email: status.claudeEmail)
+            }
+        } catch APIError.serverRefreshActive {
+            // Server took over between status check and deposit
+            logger.info("Server refresh became active during recovery deposit")
+            viewModel.state = .serverManaged(email: nil)
+        } catch APIError.unauthorized {
+            logger.warning("Firebase token unauthorized during recovery, clearing credentials")
+            KeychainManager.shared.deleteEluuCredentials()
+            viewModel.state = .authError
+            stopSyncing()
+        } catch {
+            consecutiveFailures += 1
+            logger.error("Recovery deposit failed (\(self.consecutiveFailures) consecutive): \(error.localizedDescription)")
             viewModel.state = .networkError(failureCount: consecutiveFailures)
         }
     }

@@ -10,6 +10,8 @@ struct ClaudeOAuthData: Codable {
     let refreshToken: String
     let expiresAt: Int64  // epoch milliseconds
     let scopes: [String]?
+    let subscriptionType: String?
+    let rateLimitTier: String?
 
     var expiresAtDate: Date {
         Date(timeIntervalSince1970: Double(expiresAt) / 1000.0)

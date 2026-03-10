@@ -28,7 +28,7 @@ struct MenuBarView: View {
         VStack(spacing: 0) {
             // Header
             headerView
-            
+
             // Content
             VStack(spacing: 12) {
                 switch viewModel.state {
@@ -36,18 +36,20 @@ struct MenuBarView: View {
                     notSignedInView
                 case .noClaudeCode:
                     noClaudeCodeView
-                case .keychainDenied:
-                    keychainDeniedView
                 case .syncing:
                     syncingView
-                case .connected(let email, let expiresAt, let lastSynced):
-                    connectedView(email: email, expiresAt: expiresAt, lastSynced: lastSynced)
+                case .connected(let email, let subscription, let expiresAt, let lastSynced):
+                    connectedView(email: email, subscription: subscription, expiresAt: expiresAt, lastSynced: lastSynced)
                 case .tokenExpired:
                     tokenExpiredView
                 case .authError:
                     authErrorView
                 case .networkError(let count):
                     networkErrorView(failureCount: count)
+                case .serverManaged(let email):
+                    serverManagedView(email: email)
+                case .serverNeedsRecovery(let email):
+                    serverNeedsRecoveryView(email: email)
                 }
             }
             .padding(.horizontal, 16)
@@ -246,37 +248,6 @@ struct MenuBarView: View {
         }
     }
 
-    // MARK: - Keychain Access Denied
-
-    private var keychainDeniedView: some View {
-        VStack(spacing: 12) {
-            statusCard {
-                HStack(spacing: 10) {
-                    statusDot(color: .eluuYellow)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Keychain Access Required")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.eluuCream)
-
-                        Text("When prompted, click **\"Always Allow\"** to let Eluu read Claude Code credentials.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.eluuCreamDim)
-                            .lineSpacing(2)
-                    }
-
-                    Spacer()
-                }
-            }
-
-            secondaryButton("Retry") {
-                Task {
-                    await syncManager.performSync(viewModel: viewModel)
-                }
-            }
-        }
-    }
-
     // MARK: - Syncing
 
     private var syncingView: some View {
@@ -297,7 +268,7 @@ struct MenuBarView: View {
 
     // MARK: - Connected
 
-    private func connectedView(email: String?, expiresAt: Date, lastSynced: Date) -> some View {
+    private func connectedView(email: String?, subscription: String?, expiresAt: Date, lastSynced: Date) -> some View {
         VStack(spacing: 12) {
             statusCard {
                 VStack(alignment: .leading, spacing: 10) {
@@ -313,11 +284,11 @@ struct MenuBarView: View {
                         infoRow(icon: "person.circle", text: email)
                     }
 
-                    if viewModel.serverRefreshEnabled {
-                        cloudSyncBadge
-                    } else {
-                        infoRow(icon: "clock", text: "Expires \(expiresAt, style: .relative)")
+                    if let subscription = subscription {
+                        infoRow(icon: "creditcard", text: subscription.capitalized)
                     }
+
+                    infoRow(icon: "clock", text: "Expires \(expiresAt, style: .relative)")
 
                     infoRow(icon: "arrow.clockwise", text: "Synced \(lastSynced, style: .relative)")
                 }
@@ -432,6 +403,90 @@ struct MenuBarView: View {
             secondaryButton("Retry Now") {
                 Task {
                     await syncManager.performSync(viewModel: viewModel)
+                }
+            }
+        }
+    }
+
+    // MARK: - Server Managed
+
+    private func serverManagedView(email: String?) -> some View {
+        VStack(spacing: 12) {
+            statusCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        statusDot(color: .eluuGreen)
+                        Text("Managed by Server")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.eluuGreen)
+                        Spacer()
+                    }
+
+                    if let email = email {
+                        infoRow(icon: "person.circle", text: email)
+                    }
+
+                    Text("Server-side refresh is active. Your token is being refreshed automatically.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.eluuCreamDim)
+                        .lineSpacing(2)
+
+                    cloudSyncBadge
+                }
+            }
+
+            secondaryButton("Sign Out", role: .destructive) {
+                syncManager.stopSyncing()
+                syncManager.lastDepositedExpiresAt = nil
+                syncManager.consecutiveFailures = 0
+                authManager.signOut()
+                viewModel.state = .notSignedIn
+            }
+        }
+    }
+
+    // MARK: - Server Needs Recovery
+
+    private func serverNeedsRecoveryView(email: String?) -> some View {
+        VStack(spacing: 12) {
+            statusCard {
+                HStack(spacing: 10) {
+                    statusDot(color: .eluuOrange)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Connection Lost")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.eluuOrange)
+
+                        if let email = email {
+                            Text(email)
+                                .font(.system(size: 11))
+                                .foregroundColor(.eluuCreamDim)
+                        }
+
+                        Text("Your Claude Code connection expired after multiple retry attempts.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.eluuCreamDim)
+                            .lineSpacing(2)
+                    }
+
+                    Spacer()
+                }
+            }
+
+            HStack(spacing: 8) {
+                secondaryButton("Reconnect") {
+                    Task {
+                        await syncManager.performSync(viewModel: viewModel)
+                    }
+                }
+
+                secondaryButton("Sign Out", role: .destructive) {
+                    syncManager.stopSyncing()
+                    syncManager.lastDepositedExpiresAt = nil
+                    syncManager.consecutiveFailures = 0
+                    authManager.signOut()
+                    viewModel.state = .notSignedIn
                 }
             }
         }

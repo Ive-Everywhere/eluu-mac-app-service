@@ -4,6 +4,7 @@ enum APIError: LocalizedError {
     case unauthorized       // 401 — Firebase token expired
     case rateLimited        // 429
     case validationFailed(String)  // 422
+    case serverRefreshActive   // 409 — server is managing tokens
     case serverError(Int)   // 5xx
     case networkError(Error)
 
@@ -12,6 +13,7 @@ enum APIError: LocalizedError {
         case .unauthorized: return "Authentication expired. Please sign in again."
         case .rateLimited: return "Too many requests. Will retry shortly."
         case .validationFailed(let msg): return "Validation error: \(msg)"
+        case .serverRefreshActive: return "Server is managing token refresh. Deposit skipped."
         case .serverError(let code): return "Server error (\(code))"
         case .networkError(let err): return "Network error: \(err.localizedDescription)"
         }
@@ -20,7 +22,7 @@ enum APIError: LocalizedError {
     var isTransient: Bool {
         switch self {
         case .rateLimited, .serverError, .networkError: return true
-        case .unauthorized, .validationFailed: return false
+        case .unauthorized, .validationFailed, .serverRefreshActive: return false
         }
     }
 }
@@ -38,6 +40,7 @@ struct APIResponse<T: Decodable>: Decodable {
 
 struct DepositResult: Decodable {
     let success: Bool
+    let recovered: Bool?  // present on recovery deposits
 }
 
 struct ConnectionStatus: Decodable {
@@ -47,6 +50,11 @@ struct ConnectionStatus: Decodable {
     let serverRefreshEnabled: Bool?
     let tokenExpiresAt: String?
     let lastRefreshedAt: String?
+    let tokenExpired: Bool?
+    let isActive: Bool?
+    let needsRecovery: Bool?
+    let refreshFailCount: Int?
+    let refreshFailedAt: String?
 }
 
 final class APIClient {
@@ -97,6 +105,8 @@ final class APIClient {
             return
         case 401:
             throw APIError.unauthorized
+        case 409:
+            throw APIError.serverRefreshActive
         case 422:
             let errorMsg = String(data: data, encoding: .utf8) ?? "Unknown"
             throw APIError.validationFailed(errorMsg)

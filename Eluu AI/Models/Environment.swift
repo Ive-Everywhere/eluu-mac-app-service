@@ -3,21 +3,23 @@ import Observation
 
 enum AppEnvironment: String, CaseIterable {
     case production
+    case preprod
     case staging
     case local
 
     /// Only show `local` in debug builds; archive/release hides it from the picker.
     static var allCases: [AppEnvironment] {
         #if DEBUG
-        [.production, .staging, .local]
+        [.production, .preprod, .staging, .local]
         #else
-        [.production, .staging]
+        [.production, .preprod, .staging]
         #endif
     }
 
     var apiBaseURL: String {
         switch self {
         case .production: return "https://api.eluu.ai"
+        case .preprod: return "https://preprod-api.eluu.ai"
         case .staging: return "https://staging-api.eluu.ai"
         case .local: return "http://localhost:3001"
         }
@@ -26,6 +28,7 @@ enum AppEnvironment: String, CaseIterable {
     var webBaseURL: String {
         switch self {
         case .production: return "https://app.eluu.ai"
+        case .preprod: return "https://preprod-app.eluu.ai"
         case .staging: return "https://staging-app.eluu.ai"
         case .local: return "http://localhost:3000"
         }
@@ -34,6 +37,7 @@ enum AppEnvironment: String, CaseIterable {
     var displayName: String {
         switch self {
         case .production: return "Production"
+        case .preprod: return "Pre-Prod"
         case .staging: return "Staging"
         case .local: return "Local"
         }
