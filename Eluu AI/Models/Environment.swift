@@ -30,7 +30,7 @@ enum AppEnvironment: String, CaseIterable {
         case .production: return "https://app.eluu.ai"
         case .preprod: return "https://preprod-app.eluu.ai"
         case .staging: return "https://staging-app.eluu.ai"
-        case .local: return "http://localhost:3000"
+        case .local: return "https://localhost:3000"
         }
     }
 

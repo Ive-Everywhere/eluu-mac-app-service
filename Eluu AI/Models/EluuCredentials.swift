@@ -4,6 +4,13 @@ import Foundation
 struct EluuCredentials: Codable {
     let firebaseToken: String
     let email: String?
+    let sessionToken: String?
+
+    /// The token to use for API Authorization header.
+    /// Uses sessionToken (new auth) if available, falls back to firebaseToken (old auth).
+    var authToken: String {
+        sessionToken ?? firebaseToken
+    }
 }
 
 extension KeychainManager {

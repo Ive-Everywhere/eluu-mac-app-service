@@ -110,14 +110,22 @@ final class AuthManager {
                 connection.cancel()
             })
 
-            let credentials = EluuCredentials(firebaseToken: token, email: email)
+            // Exchange Firebase token for session token (new auth).
+            // Falls back gracefully if endpoint doesn't exist (old env).
+            Task {
+                let sessionToken = await APIClient.shared.login(firebaseToken: token)
+                let credentials = EluuCredentials(
+                    firebaseToken: token,
+                    email: email,
+                    sessionToken: sessionToken
+                )
 
-            // Store in Keychain
-            do {
-                try KeychainManager.shared.writeEluuCredentials(credentials)
-                completion(.success(credentials))
-            } catch {
-                completion(.failure(error))
+                do {
+                    try KeychainManager.shared.writeEluuCredentials(credentials)
+                    completion(.success(credentials))
+                } catch {
+                    completion(.failure(error))
+                }
             }
         }
     }

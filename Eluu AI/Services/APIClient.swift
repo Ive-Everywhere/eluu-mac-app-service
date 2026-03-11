@@ -43,6 +43,17 @@ struct DepositResult: Decodable {
     let recovered: Bool?  // present on recovery deposits
 }
 
+struct LoginResponse: Decodable {
+    let user: LoginUser
+    let mobileSessionToken: String
+}
+
+struct LoginUser: Decodable {
+    let id: String
+    let email: String
+    let name: String
+}
+
 struct ConnectionStatus: Decodable {
     let connected: Bool
     let claudeEmail: String?
@@ -76,13 +87,43 @@ final class APIClient {
         self.decoder = JSONDecoder()
     }
 
+    /// Exchange Firebase token for a session token via POST /api/auth/login.
+    /// Returns the session token on success, nil if the endpoint doesn't exist (old env).
+    func login(firebaseToken: String) async -> String? {
+        struct LoginRequest: Encodable {
+            let firebaseToken: String
+            let clientType: String
+        }
+
+        let body = LoginRequest(firebaseToken: firebaseToken, clientType: "MOBILE")
+
+        var request = URLRequest(url: URL(string: "\(baseURL)/api/auth/login")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? encoder.encode(body)
+
+        do {
+            let (data, response) = try await performRequest(request)
+            let httpResponse = response as! HTTPURLResponse
+
+            guard (200...299).contains(httpResponse.statusCode) else {
+                return nil  // endpoint doesn't exist or other error — fall back to old auth
+            }
+
+            let loginResponse = try decoder.decode(APIResponse<LoginResponse>.self, from: data)
+            return loginResponse.data.mobileSessionToken
+        } catch {
+            return nil  // network error — fall back to old auth
+        }
+    }
+
     /// Deposit Claude Code tokens to the API.
     func deposit(
         accessToken: String,
         refreshToken: String,
         expiresAt: Int64,
         email: String?,
-        firebaseToken: String
+        authToken: String
     ) async throws {
         let body = DepositRequest(
             accessToken: accessToken,
@@ -94,7 +135,7 @@ final class APIClient {
         var request = URLRequest(url: URL(string: "\(baseURL)/api/users/me/claude-oauth/deposit")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(firebaseToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
         request.httpBody = try encoder.encode(body)
 
         let (data, response) = try await performRequest(request)
@@ -118,9 +159,9 @@ final class APIClient {
     }
 
     /// Get connection status from the API.
-    func getStatus(firebaseToken: String) async throws -> ConnectionStatus {
+    func getStatus(authToken: String) async throws -> ConnectionStatus {
         var request = URLRequest(url: URL(string: "\(baseURL)/api/users/me/claude-oauth/status")!)
-        request.setValue("Bearer \(firebaseToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await performRequest(request)
         let httpResponse = response as! HTTPURLResponse

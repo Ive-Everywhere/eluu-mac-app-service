@@ -53,15 +53,28 @@ final class SyncManager {
         // 2. GET /status to determine server state
         let status: ConnectionStatus?
         do {
-            status = try await APIClient.shared.getStatus(firebaseToken: eluuCreds.firebaseToken)
+            status = try await APIClient.shared.getStatus(authToken: eluuCreds.authToken)
         } catch let error as APIError {
             switch error {
             case .unauthorized:
-                logger.warning("Firebase token unauthorized during status check, clearing credentials")
-                KeychainManager.shared.deleteEluuCredentials()
-                viewModel.state = .authError
-                stopSyncing()
-                return
+                // Try to re-login with Firebase token to get a new session
+                if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
+                    logger.info("Session expired, obtained new session token")
+                    let refreshed = EluuCredentials(
+                        firebaseToken: eluuCreds.firebaseToken,
+                        email: eluuCreds.email,
+                        sessionToken: newSessionToken
+                    )
+                    try? KeychainManager.shared.writeEluuCredentials(refreshed)
+                    // Retry with new credentials
+                    status = try? await APIClient.shared.getStatus(authToken: refreshed.authToken)
+                } else {
+                    logger.warning("Session re-login failed, clearing credentials")
+                    KeychainManager.shared.deleteEluuCredentials()
+                    viewModel.state = .authError
+                    stopSyncing()
+                    return
+                }
             default:
                 logger.warning("Status check failed: \(error.localizedDescription), proceeding with normal flow")
                 status = nil
@@ -132,7 +145,7 @@ final class SyncManager {
                 refreshToken: claudeCreds.refreshToken,
                 expiresAt: claudeCreds.expiresAt,
                 email: eluuCreds.email,
-                firebaseToken: eluuCreds.firebaseToken
+                authToken: eluuCreds.authToken
             )
 
             logger.info("Deposit successful")
@@ -151,10 +164,38 @@ final class SyncManager {
             logger.info("Server refresh became active during deposit, switching to managed state")
             viewModel.state = .serverManaged(email: nil)
         } catch APIError.unauthorized {
-            logger.warning("Firebase token unauthorized during deposit, clearing credentials")
-            KeychainManager.shared.deleteEluuCredentials()
-            viewModel.state = .authError
-            stopSyncing()
+            // Try to re-login with Firebase token to get a new session
+            if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
+                logger.info("Session expired during deposit, obtained new session token")
+                let refreshed = EluuCredentials(
+                    firebaseToken: eluuCreds.firebaseToken,
+                    email: eluuCreds.email,
+                    sessionToken: newSessionToken
+                )
+                try? KeychainManager.shared.writeEluuCredentials(refreshed)
+                // Retry deposit with new token
+                try? await APIClient.shared.deposit(
+                    accessToken: claudeCreds.accessToken,
+                    refreshToken: claudeCreds.refreshToken,
+                    expiresAt: claudeCreds.expiresAt,
+                    email: eluuCreds.email,
+                    authToken: refreshed.authToken
+                )
+                lastDepositedExpiresAt = claudeCreds.expiresAt
+                lastSyncedAt = Date()
+                consecutiveFailures = 0
+                viewModel.state = .connected(
+                    email: status?.claudeEmail ?? eluuCreds.email,
+                    subscription: claudeCreds.subscriptionType,
+                    expiresAt: claudeCreds.expiresAtDate,
+                    lastSynced: Date()
+                )
+            } else {
+                logger.warning("Session re-login failed, clearing credentials")
+                KeychainManager.shared.deleteEluuCredentials()
+                viewModel.state = .authError
+                stopSyncing()
+            }
         } catch APIError.rateLimited {
             // Restore previous connected state if we had a successful sync before
             if let lastSynced = lastSyncedAt {
@@ -198,7 +239,7 @@ final class SyncManager {
                 refreshToken: claudeCreds.refreshToken,
                 expiresAt: claudeCreds.expiresAt,
                 email: eluuCreds.email,
-                firebaseToken: eluuCreds.firebaseToken
+                authToken: eluuCreds.authToken
             )
 
             logger.info("Recovery deposit successful")
@@ -206,7 +247,7 @@ final class SyncManager {
             lastSyncedAt = Date()
 
             // After recovery deposit, check status again to see if server recovered
-            if let updatedStatus = try? await APIClient.shared.getStatus(firebaseToken: eluuCreds.firebaseToken),
+            if let updatedStatus = try? await APIClient.shared.getStatus(authToken: eluuCreds.authToken),
                updatedStatus.serverRefreshEnabled == true, updatedStatus.isActive == true {
                 viewModel.state = .serverManaged(email: updatedStatus.claudeEmail)
             } else {
@@ -218,10 +259,21 @@ final class SyncManager {
             logger.info("Server refresh became active during recovery deposit")
             viewModel.state = .serverManaged(email: nil)
         } catch APIError.unauthorized {
-            logger.warning("Firebase token unauthorized during recovery, clearing credentials")
-            KeychainManager.shared.deleteEluuCredentials()
-            viewModel.state = .authError
-            stopSyncing()
+            if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
+                logger.info("Session expired during recovery, obtained new session token — will retry next cycle")
+                let refreshed = EluuCredentials(
+                    firebaseToken: eluuCreds.firebaseToken,
+                    email: eluuCreds.email,
+                    sessionToken: newSessionToken
+                )
+                try? KeychainManager.shared.writeEluuCredentials(refreshed)
+                viewModel.state = .serverNeedsRecovery(email: status.claudeEmail)
+            } else {
+                logger.warning("Session re-login failed during recovery, clearing credentials")
+                KeychainManager.shared.deleteEluuCredentials()
+                viewModel.state = .authError
+                stopSyncing()
+            }
         } catch {
             consecutiveFailures += 1
             logger.error("Recovery deposit failed (\(self.consecutiveFailures) consecutive): \(error.localizedDescription)")
