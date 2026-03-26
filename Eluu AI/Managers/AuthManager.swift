@@ -16,7 +16,7 @@ final class AuthManager {
 
     /// Fixed port for the localhost callback server.
     /// Frontend sends tokens to http://localhost:57927/callback after auth.
-    static let callbackPort: UInt16 = 57927
+    nonisolated static let callbackPort: UInt16 = 57927
 
     /// Start auth flow: open browser, listen for callback.
     func startAuth() async throws -> EluuCredentials {
@@ -137,7 +137,7 @@ final class AuthManager {
                 )
 
                 do {
-                    try KeychainManager.shared.writeEluuCredentials(credentials)
+                    try await KeychainManager.shared.writeEluuCredentials(credentials)
                     completion(.success(credentials))
                 } catch {
                     completion(.failure(error))
