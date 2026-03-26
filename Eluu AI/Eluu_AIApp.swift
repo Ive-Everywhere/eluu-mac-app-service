@@ -16,12 +16,18 @@ struct Eluu_AIApp: App {
     @State private var syncManager = SyncManager()
     @AppStorage("hasCompletedSetup") private var hasCompletedSetup = false
 
-    // Sparkle auto-updater — checks for updates on launch and every 24h
-    private let updaterController = SPUStandardUpdaterController(
-        startingUpdater: true,
-        updaterDelegate: nil,
-        userDriverDelegate: nil
-    )
+    // Sparkle auto-updater — checks for updates on launch and every 24h.
+    // Uses SparkleDelegate to bring update alerts to front (LSUIElement apps show behind other windows).
+    private let sparkleDelegate = SparkleDelegate()
+    private let updaterController: SPUStandardUpdaterController
+
+    init() {
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: sparkleDelegate
+        )
+    }
 
     var body: some Scene {
         // Main window — opened on launch and reopen
@@ -85,5 +91,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
         }
+    }
+}
+
+/// Sparkle user driver delegate — brings update alerts to front for LSUIElement (menubar-only) apps.
+final class SparkleDelegate: NSObject, SPUStandardUserDriverDelegate {
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        // Bring app to front so the update dialog is visible
+        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 }
