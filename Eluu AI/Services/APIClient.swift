@@ -72,7 +72,7 @@ final class APIClient {
     static let shared = APIClient()
 
     private var baseURL: String {
-        EnvironmentManager.shared.apiBaseURL
+        MainActor.assumeIsolated { EnvironmentManager.shared.apiBaseURL }
     }
 
     private let session: URLSession
