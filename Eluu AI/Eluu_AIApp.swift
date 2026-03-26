@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Sparkle
 
 @main
 struct Eluu_AIApp: App {
@@ -14,6 +15,13 @@ struct Eluu_AIApp: App {
     @State private var authManager = AuthManager()
     @State private var syncManager = SyncManager()
     @AppStorage("hasCompletedSetup") private var hasCompletedSetup = false
+
+    // Sparkle auto-updater — checks for updates on launch and every 24h
+    private let updaterController = SPUStandardUpdaterController(
+        startingUpdater: true,
+        updaterDelegate: nil,
+        userDriverDelegate: nil
+    )
 
     var body: some Scene {
         // Main window — opened on launch and reopen

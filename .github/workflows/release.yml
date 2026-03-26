@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history for commit count
+
+      - name: Extract version from tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF#refs/tags/v}"
+          BUILD=$(git rev-list --count HEAD)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Version: $TAG, Build: $BUILD"
+
+      - name: Set Xcode version numbers
+        run: |
+          sed -i '' "s/MARKETING_VERSION = .*;/MARKETING_VERSION = ${{ steps.version.outputs.tag }};/" \
+            "Eluu AI.xcodeproj/project.pbxproj"
+          sed -i '' "s/CURRENT_PROJECT_VERSION = .*;/CURRENT_PROJECT_VERSION = ${{ steps.version.outputs.build }};/" \
+            "Eluu AI.xcodeproj/project.pbxproj"
+
+      - name: Import signing certificate
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          # Create temporary keychain
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Import certificate
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" \
+            -P "$CERT_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          rm "$RUNNER_TEMP/cert.p12"
+
+          # Add to search list
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          # Allow codesign access without prompt
+          security set-key-partition-list -S apple-tool:,apple: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Resolve SPM dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "Eluu AI.xcodeproj" \
+            -scheme "Eluu AI"
+
+      - name: Build archive
+        run: |
+          xcodebuild archive \
+            -project "Eluu AI.xcodeproj" \
+            -scheme "Eluu AI" \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/EluuAI.xcarchive" \
+            CODE_SIGN_STYLE=automatic \
+            DEVELOPMENT_TEAM=3XTA7ATAPR
+
+      - name: Export archive
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/EluuAI.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/export"
+
+      - name: Notarize app
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          APP_PATH="$RUNNER_TEMP/export/Eluu AI.app"
+
+          # Zip for notarization
+          ditto -c -k --keepParent "$APP_PATH" "$RUNNER_TEMP/EluuAI.zip"
+
+          # Submit and wait
+          xcrun notarytool submit "$RUNNER_TEMP/EluuAI.zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_ID_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+
+          # Staple the ticket into the app
+          xcrun stapler staple "$APP_PATH"
+
+      - name: Create DMG
+        run: |
+          ./scripts/create-dmg.sh "$RUNNER_TEMP/export/Eluu AI.app"
+
+      - name: Sign DMG for Sparkle
+        id: sparkle_sign
+        env:
+          SPARKLE_EDDSA_KEY: ${{ secrets.SPARKLE_EDDSA_KEY }}
+        run: |
+          DMG_PATH="build/Eluu-AI-Installer.dmg"
+
+          # Download Sparkle sign_update tool
+          SPARKLE_VERSION="2.7.5"
+          curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP" "bin/sign_update"
+
+          # Sign DMG
+          SIGNATURE=$("$RUNNER_TEMP/bin/sign_update" "$DMG_PATH" --ed-key-file <(echo "$SPARKLE_EDDSA_KEY") | grep "sparkle:edSignature=" | sed 's/.*sparkle:edSignature="\(.*\)".*/\1/')
+          echo "signature=$SIGNATURE" >> "$GITHUB_OUTPUT"
+
+      - name: Generate appcast.xml
+        run: |
+          VERSION="${{ steps.version.outputs.tag }}"
+          BUILD="${{ steps.version.outputs.build }}"
+          DMG_URL="https://github.com/${{ github.repository }}/releases/download/v${VERSION}/Eluu-AI-Installer.dmg"
+          DMG_PATH="build/Eluu-AI-Installer.dmg"
+          SIGNATURE="${{ steps.sparkle_sign.outputs.signature }}"
+
+          ./scripts/generate-appcast.sh "$VERSION" "$BUILD" "$DMG_URL" "$DMG_PATH" "$SIGNATURE" > build/appcast.xml
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.version.outputs.tag }}"
+          gh release create "v${VERSION}" \
+            --title "Eluu AI v${VERSION}" \
+            --generate-notes \
+            build/Eluu-AI-Installer.dmg \
+            build/appcast.xml
+
+      - name: Cleanup keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
