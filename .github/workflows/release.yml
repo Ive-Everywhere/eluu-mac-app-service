@@ -26,6 +26,16 @@ jobs:
           echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           echo "Version: $TAG, Build: $BUILD"
 
+          # Fail if this build number was already released (same commit tagged twice)
+          PREV_TAG=$(git tag --sort=-v:refname | grep '^v' | sed -n '2p')
+          if [ -n "$PREV_TAG" ]; then
+            PREV_BUILD=$(git rev-list --count "$PREV_TAG")
+            if [ "$BUILD" = "$PREV_BUILD" ]; then
+              echo "::error::Build number $BUILD is the same as previous release $PREV_TAG. Tag a commit with actual changes."
+              exit 1
+            fi
+          fi
+
       - name: Set Xcode version numbers
         run: |
           sed -i '' "s/MARKETING_VERSION = .*;/MARKETING_VERSION = ${{ steps.version.outputs.tag }};/" \
