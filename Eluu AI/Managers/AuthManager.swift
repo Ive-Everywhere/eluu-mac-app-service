@@ -137,7 +137,7 @@ final class AuthManager {
                 )
 
                 do {
-                    try await KeychainManager.shared.writeEluuCredentials(credentials)
+                    try KeychainManager.shared.writeEluuCredentials(credentials)
                     completion(.success(credentials))
                 } catch {
                     completion(.failure(error))
