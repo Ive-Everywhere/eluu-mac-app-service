@@ -122,7 +122,7 @@ jobs:
           DMG_PATH="build/Eluu-AI-Installer.dmg"
 
           # Download Sparkle sign_update tool
-          SPARKLE_VERSION="2.7.5"
+          SPARKLE_VERSION="2.9.0"
           curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" \
             | tar -xJ -C "$RUNNER_TEMP" "bin/sign_update"
 
