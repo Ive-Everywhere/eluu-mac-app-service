@@ -8,249 +8,168 @@ A macOS menubar app that bridges Claude Code's local OAuth credentials to the El
 
 ## Tech Stack
 
-- **Language:** Swift 6
+- **Language:** Swift (language mode 5.0, compiled with Swift 6 toolchain)
 - **UI:** SwiftUI
-- **Platform:** macOS 13+ (Ventura or later)
+- **Platform:** macOS 15+ (Sequoia or later)
 - **Build:** Xcode, Swift Package Manager
-- **No external dependencies** — everything uses Apple-native APIs
-
-## Architecture
-
-```
-┌──────────────────────────────────────┐
-│         EluuCompanion (MenuBarExtra)  │
-│                                      │
-│  ┌────────────┐   ┌───────────────┐  │
-│  │ KeychainMgr│   │  APIClient    │  │
-│  │            │   │               │  │
-│  │ reads:     │   │ POST /deposit │  │
-│  │  Claude    │   │ GET  /status  │  │
-│  │  Code      │   │               │  │
-│  │  creds     │   │ Auth: Bearer  │  │
-│  │            │   │  <firebase>   │  │
-│  └────────────┘   └───────────────┘  │
-│         │                │           │
-│         ▼                ▼           │
-│  ┌──────────────────────────────┐    │
-│  │      SyncManager             │    │
-│  │  Timer: every 5 min          │    │
-│  │  Reads keychain → deposits   │    │
-│  │  Compares expiresAt to skip  │    │
-│  │  unchanged tokens            │    │
-│  └──────────────────────────────┘    │
-│                                      │
-│  ┌──────────────────────────────┐    │
-│  │      AuthManager             │    │
-│  │  Starts localhost HTTP server│    │
-│  │  Opens browser for Firebase  │    │
-│  │  auth, receives token via    │    │
-│  │  callback, stores in Keychain│    │
-│  └──────────────────────────────┘    │
-└──────────────────────────────────────┘
-```
-
-## Key Data Formats
-
-### Claude Code Keychain Entry
-
-**Service name:** `Claude Code-credentials`
-**Read via:** `SecItemCopyMatching` with `kSecAttrService: "Claude Code-credentials"`
-
-```json
-{
-  "claudeAiOauth": {
-    "accessToken": "sk-ant-oat01-...",
-    "refreshToken": "sk-ant-ort01-...",
-    "expiresAt": 1741305960000,
-    "scopes": ["user:inference", "user:profile"]
-  }
-}
-```
-
-- `expiresAt` is epoch **milliseconds** (not seconds)
-- Access tokens expire every 8-15 hours
-- Claude Code refreshes tokens locally, so the Keychain always has a fresh token as long as Claude Code is running
-
-### Eluu Credentials Keychain Entry
-
-**Service name:** `eluu-ai-credentials`
-**Stored by:** This app after Firebase auth
-
-```json
-{
-  "firebaseToken": "<firebase_id_token>",
-  "email": "user@example.com"
-}
-```
-
-## API Endpoints
-
-**Base URL:** `https://api.keepacheque.com` (production), `http://localhost:3001` (dev)
-
-All endpoints require `Authorization: Bearer <firebase_id_token>` header.
-
-### POST /api/users/me/claude-oauth/deposit
-
-Deposits Claude Code tokens to the API. Rate limited to 2 requests per 30 seconds.
-
-**Request:**
-```json
-{
-  "accessToken": "sk-ant-oat01-...",
-  "refreshToken": "sk-ant-ort01-...",
-  "expiresAt": 1741305960000,
-  "email": "user@claude.ai"
-}
-```
-- `expiresAt`: epoch milliseconds, must be in the future, must be > 1_000_000_000_000
-- `email`: optional, displayed in the web UI
-
-**Response (201):**
-```json
-{ "data": { "success": true } }
-```
-
-**Errors:**
-- `401` — Firebase token invalid/expired → re-auth needed
-- `422` — Validation failed (expiresAt in past, missing fields)
-- `429` — Rate limited (more than 2 deposits in 30 seconds)
-
-### GET /api/users/me/claude-oauth/status
-
-Returns connection status (no tokens exposed).
-
-**Response (200):**
-```json
-{
-  "data": {
-    "connected": true,
-    "claudeEmail": "user@claude.ai",
-    "sharedWithTeam": false,
-    "serverRefreshEnabled": false,
-    "tokenExpiresAt": "2026-03-06T15:26:00.000Z",
-    "lastRefreshedAt": "2026-03-06T14:20:00.000Z"
-  }
-}
-```
-
-Or when not connected:
-```json
-{ "data": { "connected": false } }
-```
-
-## App States
-
-| State | Condition | UI |
-|-------|-----------|-----|
-| **Not Signed In** | No Firebase token in Keychain | "Sign in to Eluu" button |
-| **No Claude Code** | Signed in, but `Claude Code-credentials` not in Keychain | "Install Claude Code and run `claude /login`" message |
-| **Syncing** | Has both tokens, actively depositing | Green dot, spinning indicator |
-| **Connected** | Last deposit succeeded | Green dot, email, expiry countdown, last synced |
-| **Token Expired** | Claude Code token `expiresAt` is in the past | Yellow warning, "Run `claude /login`" |
-| **Auth Error** | API returned 401 on deposit | Red dot, "Sign in again" button |
-| **Network Error** | 3+ consecutive deposit failures (non-401) | Orange warning, retry button |
-
-## Auth Flow (Firebase via Browser)
-
-1. App starts a lightweight HTTP server on a random available port (e.g., `localhost:48293`)
-2. App opens `https://app.keepacheque.com/auth/desktop?port=48293` in the default browser
-3. The web app authenticates the user (Google/GitHub OAuth via Firebase)
-4. Web app redirects to `http://localhost:48293/callback?token=<firebase_id_token>&email=<user_email>`
-5. App receives the token, stores `{ firebaseToken, email }` in Keychain as `eluu-ai-credentials`
-6. App shuts down the HTTP server
-7. App immediately reads Claude Code credentials and does first deposit
-
-## Polling Logic
-
-```
-On launch:
-  1. Read eluu-ai-credentials from Keychain → if missing, show sign-in
-  2. Read Claude Code-credentials from Keychain → if missing, show "install Claude Code"
-  3. Deposit immediately
-
-Every 5 minutes:
-  1. Read Claude Code-credentials
-  2. Compare expiresAt with last deposited expiresAt
-  3. If changed → deposit
-  4. If unchanged → skip (saves API calls)
-
-On deposit failure:
-  - 401 → clear Firebase token, show sign-in screen
-  - 429 → skip silently, retry next cycle
-  - Network error → increment failure counter
-    - After 3 consecutive → show warning
-    - Reset counter on success
-```
+- **Dependencies:** Sparkle 2.x (auto-update framework)
+- **CI/CD:** GitHub Actions (macOS runner)
+- **Distribution:** Notarized DMG via GitHub Releases
 
 ## Project Structure
 
 ```
-EluuCompanion/
-├── EluuCompanionApp.swift        # App entry, MenuBarExtra, no dock icon
+Eluu AI/
+├── Eluu_AIApp.swift           # App entry, MenuBarExtra, Sparkle updater
 ├── Views/
-│   ├── MenuBarView.swift         # Main popover with state-based UI
-│   ├── SignInView.swift          # "Sign in to Eluu" button
-│   ├── NoClaudeCodeView.swift    # "Install Claude Code" message
-│   ├── ConnectedView.swift       # Green dot, email, countdown, last synced
-│   └── ErrorView.swift           # Error states with actions
+│   ├── MenuBarView.swift      # Main popover with state-based UI
+│   ├── MainWindowView.swift   # Main window (post-setup)
+│   └── SetupView.swift        # First-run setup wizard
 ├── Managers/
-│   ├── AuthManager.swift         # Firebase auth via browser, localhost callback
-│   ├── SyncManager.swift         # Polling timer, deposit logic, state machine
-│   └── KeychainManager.swift     # Read/write Keychain entries
+│   ├── AuthManager.swift      # Firebase auth via browser, localhost callback
+│   ├── SyncManager.swift      # Polling timer, deposit logic, state machine
+│   └── KeychainManager.swift  # Read Claude Code credentials
 ├── Services/
-│   └── APIClient.swift           # HTTP client for deposit + status endpoints
+│   └── APIClient.swift        # HTTP client for deposit + status endpoints
 ├── Models/
-│   ├── ClaudeCredentials.swift   # Codable for Claude Code Keychain JSON
-│   ├── EluuCredentials.swift     # Codable for our Keychain JSON
-│   └── AppState.swift            # Enum for all UI states
-└── Info.plist                    # LSUIElement = true (no dock icon)
+│   ├── ClaudeCredentials.swift # Codable for Claude Code Keychain JSON
+│   ├── EluuCredentials.swift   # Codable for our credentials + file I/O
+│   ├── AppState.swift          # Enum for all UI states
+│   └── Environment.swift       # Multi-environment config (prod/staging/local)
+└── Info.plist                  # LSUIElement, Sparkle keys
+scripts/
+├── create-dmg.sh              # Branded DMG builder (uses `create-dmg`)
+├── generate-dmg-bg.sh         # DMG background image generator (ImageMagick)
+├── dmg-background@2x.png      # Pre-built retina background
+├── generate-appcast.sh        # Sparkle appcast.xml generator
+└── check-build.sh             # Local CI build check (pre-push hook)
+.github/workflows/
+└── release.yml                # CI/CD pipeline (tag push → release)
+.githooks/
+└── pre-push                   # Runs check-build.sh before push
+ExportOptions.plist            # xcodebuild Developer ID export config
 ```
 
-## Key Implementation Notes
+## Build & Release Pipeline
 
-### No Dock Icon
-Set `LSUIElement = true` in Info.plist to make the app menubar-only (no dock icon).
+### How releases work
 
-### Keychain Access
-Use `Security` framework's `SecItemCopyMatching` / `SecItemAdd` / `SecItemUpdate`. Do NOT use the `security` CLI tool — use native APIs.
+1. Push a tag: `git tag v1.3.0 && git push origin v1.3.0`
+2. GitHub Actions builds, signs (Developer ID), notarizes (Apple), creates DMG, signs for Sparkle, generates appcast.xml
+3. Creates a GitHub Release with DMG + appcast.xml
+4. Installed apps auto-detect the update via Sparkle
 
-**Reading Claude Code credentials:**
-```swift
-let query: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword,
-    kSecAttrService as String: "Claude Code-credentials",
-    kSecReturnData as String: true,
-    kSecMatchLimit as String: kSecMatchLimitOne
-]
-var result: AnyObject?
-let status = SecItemCopyMatching(query as CFDictionary, &result)
-```
+### CI/CD workflow (`.github/workflows/release.yml`)
 
-### Localhost HTTP Server
-Use `NWListener` from the `Network` framework to create a lightweight TCP listener. Parse HTTP requests manually — no need for a full HTTP framework. Only need to handle one route: `GET /callback?token=...&email=...`
+Trigger: tag push matching `v*`
 
-### Timer
-Use `Timer.scheduledTimer` or Swift Concurrency `Task.sleep` in a loop. The timer should fire every 5 minutes. Cancel and restart on sign-in/sign-out.
+Steps:
+1. **Checkout** with full history (for commit count as build number)
+2. **Version** — extracts from tag, sets `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`
+3. **Certificate** — imports Developer ID .p12 from secrets into temp keychain
+4. **Build** — `xcodebuild archive` with Developer ID signing, `MACOSX_DEPLOYMENT_TARGET=15.0`
+5. **Export** — `xcodebuild -exportArchive` with `ExportOptions.plist`
+6. **Verify Sparkle** — ensures `Sparkle.framework` is embedded in the exported app
+7. **Notarize** — `xcrun notarytool submit` + `xcrun stapler staple`
+8. **DMG** — `scripts/create-dmg.sh` (requires `create-dmg` from brew)
+9. **Sparkle sign** — EdDSA signature of the DMG
+10. **Appcast** — generates `appcast.xml` with version, URL, signature
+11. **Release** — `gh release create` with DMG + appcast.xml
 
-### No External Dependencies
-Everything uses Apple frameworks: SwiftUI, Security, Network, Foundation. No SPM packages needed.
+### GitHub Secrets required
+
+| Secret | Purpose |
+|--------|---------|
+| `DEVELOPER_ID_CERT_P12` | Base64 of Developer ID Application .p12 |
+| `DEVELOPER_ID_CERT_PASSWORD` | .p12 password |
+| `APPLE_ID` | Apple ID for notarytool (`keys.ideaception@gmail.com`) |
+| `APPLE_ID_PASSWORD` | App-specific password for notarytool |
+| `APPLE_TEAM_ID` | `3XTA7ATAPR` |
+| `SPARKLE_EDDSA_KEY` | EdDSA private key for Sparkle update signing |
+
+### Local pre-push hook
+
+`git config core.hooksPath .githooks` enables the pre-push hook that runs `scripts/check-build.sh` — same build flags as CI to catch errors before push.
+
+### Version handling
+
+- `MARKETING_VERSION` (e.g., `1.2.0`) — from git tag
+- `CURRENT_PROJECT_VERSION` (build number) — git commit count, auto-incrementing
+- No manual version bumps needed
+
+## Key Architecture Decisions
+
+### Swift concurrency
+
+- Project uses `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` and `SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES`
+- CI compiles with Swift 5 language mode but the runtime enforces strict actor isolation
+- `APIClient.baseURL` reads from `UserDefaults` directly (not `EnvironmentManager`) to avoid `@MainActor` isolation crashes on background threads
+- `AuthManager.callbackPort` is `nonisolated static` for the same reason
+
+### Session auth
+
+- App calls `POST /api/auth/login` with Firebase token → gets session token (30-day, sliding window)
+- Session token stored in `~/Library/Application Support/Eluu AI/credentials.json`
+- `EluuCredentials.authToken` prefers session token, falls back to Firebase token
+- On 401: tries re-login with Firebase token. If that fails (token expired after 1 hour), shows auth error **without clearing credentials** — session token may still work on retry
+
+### Sparkle auto-update
+
+- `SPUStandardUpdaterController` initialized in `Eluu_AIApp.swift`
+- Checks `SUFeedURL` (appcast.xml on GitHub Releases) on launch and every 24h
+- Updates verified via EdDSA signature (public key in `Info.plist`, private key in GitHub secrets)
+- `LD_RUNPATH_SEARCH_PATHS` must be `@executable_path/../Frameworks` (not `@executable_path/Frameworks`) for macOS app bundles
+
+### Keychain access
+
+- Claude Code credentials: read via `security find-generic-password -s "Claude Code-credentials" -w` (CLI, not SecItem API — avoids ACL prompts)
+- Eluu credentials: file-based at `~/Library/Application Support/Eluu AI/credentials.json` (not Keychain)
 
 ## Environment Configuration
 
-For development, the app should connect to `http://localhost:3001`. For production, `https://api.keepacheque.com`. Use a simple compile-time flag or scheme configuration:
+Environments selectable via menu bar (persisted in UserDefaults key `eluu_app_environment`):
 
-```swift
-#if DEBUG
-let apiBaseURL = "http://localhost:3001"
-let webBaseURL = "http://localhost:3000"
-#else
-let apiBaseURL = "https://api.keepacheque.com"
-let webBaseURL = "https://app.keepacheque.com"
-#endif
+| Environment | API URL | Web URL |
+|-------------|---------|---------|
+| Production | `https://api.eluu.ai` | `https://app.eluu.ai` |
+| Pre-Prod | `https://preprod-api.eluu.ai` | `https://preprod-app.eluu.ai` |
+| Staging | `https://staging-api.eluu.ai` | `https://staging-app.eluu.ai` |
+| Local (DEBUG only) | `http://localhost:3001` | `https://localhost:3000` |
+
+### Auth flow
+
+1. App starts NWListener on fixed port 57927
+2. Opens `{webBaseURL}/auth/desktop?port=57927` in browser
+3. User signs in with Google (Firebase)
+4. Frontend sends token to `http://localhost:57927/callback?token=...&email=...`
+5. NWListener responds with CORS headers (`Access-Control-Allow-Origin: *`)
+6. App calls `POST /api/auth/login` → gets session token
+7. Stores credentials, starts sync loop
+
+## Common Issues
+
+### App crashes on launch with "Library not loaded: Sparkle.framework"
+- `LD_RUNPATH_SEARCH_PATHS` must include `@executable_path/../Frameworks`
+- Sparkle.framework must be in `Contents/Frameworks/` (SPM xcframework handles this automatically)
+
+### CI build fails with Swift concurrency errors
+- CI uses `SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY` which is stricter than local Xcode
+- Don't access `@MainActor`-isolated properties from nonisolated contexts
+- The pre-push hook (`scripts/check-build.sh`) catches these locally
+
+### "Different Team IDs" error when running locally
+- Local builds with `CODE_SIGN_IDENTITY="-"` (ad-hoc) can't load Sparkle (signed with a real team)
+- Re-sign: `codesign --force --deep --sign "Apple Development: Krishna Kaipa (34ZF3T7P8R)" "path/to/Eluu AI.app"`
+- Not an issue in CI where Developer ID signs everything
+
+### DMG shows empty app name
+- The old `create-dmg.sh` used invisible filenames — replaced with `create-dmg` brew tool
+- If reverting, ensure `--icon "Eluu AI.app"` uses the real app name
+
+## Commit Format
+
 ```
+type: description
 
-## Testing Strategy
-
-- **Unit tests:** KeychainManager (mock SecItem calls), APIClient (mock URLSession), SyncManager (mock both)
-- **Manual testing:** Use the POC script at `scripts/dev/poc-claude-creds-deposit.ts` in the API repo as a reference for the deposit flow
-- **Integration:** Run API locally on port 3001, launch app, verify deposit appears in database
+Types: feat, fix, chore, ci, docs
+```
