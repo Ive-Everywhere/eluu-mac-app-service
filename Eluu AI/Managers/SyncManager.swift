@@ -40,7 +40,7 @@ final class SyncManager {
         logger.info("Starting sync cycle")
 
         // 1. Read Eluu credentials (Firebase token)
-        let eluuCreds: EluuCredentials
+        var eluuCreds: EluuCredentials
         do {
             eluuCreds = try KeychainManager.shared.readEluuCredentials()
         } catch {
@@ -57,7 +57,8 @@ final class SyncManager {
         } catch let error as APIError {
             switch error {
             case .unauthorized:
-                // Try to re-login with Firebase token to get a new session
+                // Try to re-login with Firebase token to get a new session.
+                // Firebase tokens expire after 1 hour, so this only works shortly after sign-in.
                 if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
                     logger.info("Session expired, obtained new session token")
                     let refreshed = EluuCredentials(
@@ -66,13 +67,14 @@ final class SyncManager {
                         sessionToken: newSessionToken
                     )
                     try? KeychainManager.shared.writeEluuCredentials(refreshed)
+                    eluuCreds = refreshed  // Use refreshed token for rest of sync cycle
                     // Retry with new credentials
                     status = try? await APIClient.shared.getStatus(authToken: refreshed.authToken)
                 } else {
-                    logger.warning("Session re-login failed, clearing credentials")
-                    KeychainManager.shared.deleteEluuCredentials()
+                    // Firebase token expired — don't clear credentials (session token may still work on retry).
+                    // Show auth error so user can re-authenticate via browser if needed.
+                    logger.warning("Session re-login failed (Firebase token likely expired), showing auth error")
                     viewModel.state = .authError
-                    stopSyncing()
                     return
                 }
             default:
@@ -191,10 +193,8 @@ final class SyncManager {
                     lastSynced: Date()
                 )
             } else {
-                logger.warning("Session re-login failed, clearing credentials")
-                KeychainManager.shared.deleteEluuCredentials()
+                logger.warning("Session re-login failed during deposit (Firebase token likely expired)")
                 viewModel.state = .authError
-                stopSyncing()
             }
         } catch APIError.rateLimited {
             // Restore previous connected state if we had a successful sync before
@@ -269,10 +269,8 @@ final class SyncManager {
                 try? KeychainManager.shared.writeEluuCredentials(refreshed)
                 viewModel.state = .serverNeedsRecovery(email: status.claudeEmail)
             } else {
-                logger.warning("Session re-login failed during recovery, clearing credentials")
-                KeychainManager.shared.deleteEluuCredentials()
+                logger.warning("Session re-login failed during recovery (Firebase token likely expired)")
                 viewModel.state = .authError
-                stopSyncing()
             }
         } catch {
             consecutiveFailures += 1

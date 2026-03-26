@@ -14,12 +14,16 @@ final class AuthManager {
         EnvironmentManager.shared.webBaseURL
     }
 
+    /// Fixed port for the localhost callback server.
+    /// Frontend sends tokens to http://localhost:57927/callback after auth.
+    static let callbackPort: UInt16 = 57927
+
     /// Start auth flow: open browser, listen for callback.
     func startAuth() async throws -> EluuCredentials {
         isAuthenticating = true
         defer { isAuthenticating = false }
 
-        let listener = try NWListener(using: .tcp, on: .any)
+        let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: Self.callbackPort)!)
         self.listener = listener
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -40,8 +44,7 @@ final class AuthManager {
             listener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    guard let port = listener.port?.rawValue else { return }
-                    let urlString = "\(webBase)/auth/desktop?port=\(port)"
+                    let urlString = "\(webBase)/auth/desktop?port=\(AuthManager.callbackPort)"
                     if let url = URL(string: urlString) {
                         NSWorkspace.shared.open(url)
                     }
@@ -80,10 +83,13 @@ final class AuthManager {
                 return
             }
 
+            // CORS headers for cross-origin fetch from https:// staging/prod to http://localhost
+            let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *"
+
             // Parse "GET /callback?token=...&email=... HTTP/1.1"
             let parts = requestString.split(separator: " ")
             guard parts.count >= 2 else {
-                let errorResponse = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Error</h1><p>Invalid request.</p></body></html>"
+                let errorResponse = "HTTP/1.1 400 Bad Request\r\n\(cors)\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Error</h1><p>Invalid request.</p></body></html>"
                 connection.send(content: errorResponse.data(using: .utf8), completion: .contentProcessed { _ in
                     connection.cancel()
                 })
@@ -91,10 +97,20 @@ final class AuthManager {
                 return
             }
 
+            // Handle CORS preflight
+            let method = String(parts[0])
+            if method == "OPTIONS" {
+                let preflightResponse = "HTTP/1.1 204 No Content\r\n\(cors)\r\n\r\n"
+                connection.send(content: preflightResponse.data(using: .utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
             let path = String(parts[1])
             guard let components = URLComponents(string: path),
                   let token = components.queryItems?.first(where: { $0.name == "token" })?.value else {
-                let errorResponse = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Error</h1><p>Missing token parameter.</p></body></html>"
+                let errorResponse = "HTTP/1.1 400 Bad Request\r\n\(cors)\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Error</h1><p>Missing token parameter.</p></body></html>"
                 connection.send(content: errorResponse.data(using: .utf8), completion: .contentProcessed { _ in
                     connection.cancel()
                 })
@@ -105,7 +121,7 @@ final class AuthManager {
             let email = components.queryItems?.first(where: { $0.name == "email" })?.value
 
             // Send success response
-            let successResponse = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Success!</h1><p>You can close this tab and return to the Eluu Companion app.</p></body></html>"
+            let successResponse = "HTTP/1.1 200 OK\r\n\(cors)\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Success!</h1><p>You can close this tab and return to the Eluu Companion app.</p></body></html>"
             connection.send(content: successResponse.data(using: .utf8), completion: .contentProcessed { _ in
                 connection.cancel()
             })

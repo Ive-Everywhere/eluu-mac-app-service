@@ -82,6 +82,11 @@ final class APIClient {
     private init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 15
+        // Disable cookie storage — we use Bearer tokens exclusively.
+        // Cookies from the login response (HttpOnly session cookie meant for web)
+        // would otherwise override our Bearer token in the auth middleware.
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
         self.session = URLSession(configuration: config)
         self.encoder = JSONEncoder()
         self.decoder = JSONDecoder()
