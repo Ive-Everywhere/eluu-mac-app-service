@@ -96,6 +96,31 @@ jobs:
             -exportOptionsPlist ExportOptions.plist \
             -exportPath "$RUNNER_TEMP/export"
 
+      - name: Verify Sparkle embedded
+        run: |
+          APP_PATH="$RUNNER_TEMP/export/Eluu AI.app"
+          if [ ! -d "$APP_PATH/Contents/Frameworks/Sparkle.framework" ]; then
+            echo "Sparkle.framework not found in exported app, copying from archive..."
+            ARCHIVE_APP="$RUNNER_TEMP/EluuAI.xcarchive/Products/Applications/Eluu AI.app"
+            if [ -d "$ARCHIVE_APP/Contents/Frameworks/Sparkle.framework" ]; then
+              cp -R "$ARCHIVE_APP/Contents/Frameworks/Sparkle.framework" "$APP_PATH/Contents/Frameworks/"
+            else
+              echo "Sparkle.framework not in archive either, copying from build products..."
+              SPARKLE_SRC=$(find "$RUNNER_TEMP/EluuAI.xcarchive" -name "Sparkle.framework" -type d | head -1)
+              if [ -n "$SPARKLE_SRC" ]; then
+                mkdir -p "$APP_PATH/Contents/Frameworks"
+                cp -R "$SPARKLE_SRC" "$APP_PATH/Contents/Frameworks/"
+              else
+                echo "ERROR: Cannot find Sparkle.framework anywhere"
+                exit 1
+              fi
+            fi
+            # Re-sign the app after modifying contents
+            codesign --force --deep --sign "Developer ID Application" "$APP_PATH"
+          fi
+          echo "Sparkle.framework contents:"
+          ls -la "$APP_PATH/Contents/Frameworks/Sparkle.framework/Versions/B/" | head -5
+
       - name: Notarize app
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
