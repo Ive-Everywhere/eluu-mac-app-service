@@ -1,0 +1,18 @@
+#!/bin/bash
+#
+# pre-push hook — runs local CI build check before allowing push.
+# Matches GitHub Actions build config to catch errors locally.
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(git rev-parse --show-toplevel)/scripts"
+
+echo "🔍 Running pre-push build check..."
+
+if ! "$SCRIPT_DIR/check-build.sh"; then
+    echo "❌ Build check failed. Push aborted."
+    exit 1
+fi
+
+echo "✅ Build check passed."
