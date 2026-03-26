@@ -72,7 +72,12 @@ final class APIClient {
     static let shared = APIClient()
 
     private var baseURL: String {
-        MainActor.assumeIsolated { EnvironmentManager.shared.apiBaseURL }
+        // Read the environment's raw value from UserDefaults (thread-safe)
+        // to avoid MainActor isolation issues at runtime.
+        let key = "eluu_app_environment"
+        let envRaw = UserDefaults.standard.string(forKey: key) ?? "production"
+        let env = AppEnvironment(rawValue: envRaw) ?? .production
+        return env.apiBaseURL
     }
 
     private let session: URLSession
