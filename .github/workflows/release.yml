@@ -84,7 +84,8 @@ jobs:
             CODE_SIGN_STYLE=manual \
             CODE_SIGN_IDENTITY="Developer ID Application" \
             DEVELOPMENT_TEAM=3XTA7ATAPR \
-            MACOSX_DEPLOYMENT_TARGET=15.0
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            SWIFT_VERSION=6.0
 
       - name: Export archive
         run: |
