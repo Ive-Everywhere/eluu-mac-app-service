@@ -10,7 +10,6 @@
 		065B280C2F75C80600FD23C8 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 065B280B2F75C80600FD23C8 /* Sparkle */; };
 /* End PBXBuildFile section */
 
-
 /* Begin PBXFileReference section */
 		06787B512F5473E000BAE54A /* Eluu AI.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Eluu AI.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */

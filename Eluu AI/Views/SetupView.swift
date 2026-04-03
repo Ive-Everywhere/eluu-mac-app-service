@@ -13,12 +13,17 @@ struct SetupView: View {
     // Auth results
     @State private var signedInEmail: String?
 
-    // Claude Code results
-    @State private var claudeConnected = false
-    @State private var claudeEmail: String?
+    // Claude Code installer
+    @State private var installer = ClaudeCodeInstaller()
+
+    // Claude Code results (kept for deposit + success summary)
+    @State private var claudeCredentials: ClaudeOAuthData?
     @State private var claudeSubscription: String?
 
-    private let totalSteps = 4
+    // Traveller Mode
+    @State private var travellerEnabled = false
+
+    private let totalSteps = 5
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,7 +38,8 @@ struct SetupView: View {
                 case 0: welcomeStep
                 case 1: signInStep
                 case 2: connectClaudeStep
-                case 3: successStep
+                case 3: travellerModeStep
+                case 4: successStep
                 default: EmptyView()
                 }
             }
@@ -140,31 +146,190 @@ struct SetupView: View {
         VStack(spacing: 24) {
             Spacer()
 
-            if claudeConnected {
+            // Icon based on installer state
+            Group {
+                switch installer.state {
+                case .credentialsFound, .completed:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 48))
+                        .foregroundColor(.eluuGreen)
+                case .installFailed, .loginFailed:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 48))
+                        .foregroundColor(.eluuOrange)
+                case .notInstalled:
+                    Image(systemName: "terminal")
+                        .font(.system(size: 48))
+                        .foregroundColor(.eluuCream.opacity(0.6))
+                default:
+                    ProgressView()
+                        .controlSize(.large)
+                }
+            }
+
+            // Text based on installer state
+            VStack(spacing: 12) {
+                Text(connectClaudeTitle)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.eluuCream)
+
+                Text(connectClaudeSubtitle)
+                    .font(.system(size: 14))
+                    .foregroundColor(.eluuCreamDim)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
+                    .frame(maxWidth: 340)
+            }
+
+            // Install log (only during/after install)
+            if !installer.installLog.isEmpty {
+                installLogView
+            }
+
+            if let error = errorMessage {
+                errorCard(message: error)
+            }
+
+            Spacer()
+
+            // Actions based on installer state
+            VStack(spacing: 12) {
+                switch installer.state {
+                case .credentialsFound:
+                    brandButton("Continue") {
+                        depositAndAdvance()
+                    }
+                case .completed:
+                    brandButton("Continue") {
+                        depositAndAdvance()
+                    }
+                case .notInstalled:
+                    brandButton("Install Claude Code") {
+                        installer.install()
+                    }
+                case .installed:
+                    // Auto-advance to login
+                    Color.clear.onAppear {
+                        installer.login()
+                    }
+                case .installFailed:
+                    brandButton("Retry Installation") {
+                        installer.install()
+                    }
+                    secondaryButton("Install Manually") {
+                        NSWorkspace.shared.open(URL(string: "https://docs.anthropic.com/en/docs/claude-code/getting-started")!)
+                    }
+                case .loginFailed:
+                    brandButton("Retry Login") {
+                        installer.login()
+                    }
+                case .pollingForCredentials:
+                    secondaryButton("Cancel") {
+                        installer.cancel()
+                        installer.state = .notInstalled
+                    }
+                default:
+                    EmptyView()
+                }
+
+                if case .credentialsFound = installer.state {} else
+                if case .completed = installer.state {} else {
+                    secondaryButton("Back") {
+                        installer.cancel()
+                        currentStep = 1
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if case .idle = installer.state {
+                installer.startCheck()
+            }
+        }
+    }
+
+    private var connectClaudeTitle: String {
+        switch installer.state {
+        case .checking: return "Checking for Claude Code..."
+        case .credentialsFound: return "Claude Code Connected"
+        case .notInstalled: return "Claude Code Not Found"
+        case .installing: return "Installing Claude Code..."
+        case .installFailed: return "Installation Failed"
+        case .installed: return "Claude Code Installed"
+        case .launchingLogin: return "Opening Browser..."
+        case .pollingForCredentials: return "Waiting for Login..."
+        case .loginFailed: return "Login Failed"
+        case .completed: return "Claude Code Connected"
+        case .idle, .cancelled: return "Connect Claude Code"
+        }
+    }
+
+    private var connectClaudeSubtitle: String {
+        switch installer.state {
+        case .checking: return "Looking for Claude Code on your system..."
+        case .credentialsFound(let creds):
+            return creds.subscriptionType ?? "Credentials found successfully"
+        case .notInstalled: return "We need to install Claude Code locally to authenticate. You will be prompted to login."
+        case .installing: return "This may take a moment..."
+        case .installFailed(let msg): return msg
+        case .installed: return "Now let's log you in..."
+        case .launchingLogin: return "Opening your browser for authentication..."
+        case .pollingForCredentials: return "Complete the login in your browser."
+        case .loginFailed(let msg): return msg
+        case .completed(let creds):
+            return creds.subscriptionType ?? "Credentials found successfully"
+        case .idle, .cancelled: return "Connect your Claude Code credentials."
+        }
+    }
+
+    private var installLogView: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Text(installer.installLog)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.eluuCream.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id("logBottom")
+            }
+            .frame(maxHeight: 120)
+            .padding(10)
+            .background(Color.black.opacity(0.3))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .onChange(of: installer.installLog) {
+                proxy.scrollTo("logBottom", anchor: .bottom)
+            }
+        }
+    }
+
+    // MARK: - Step 4: Traveller Mode
+
+    private var travellerModeStep: some View {
+        VStack(spacing: 24) {
+            Spacer()
+
+            if travellerEnabled {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 48))
                     .foregroundColor(.eluuGreen)
             } else {
-                Image(systemName: "terminal")
+                Image(systemName: "cloud")
                     .font(.system(size: 48))
                     .foregroundColor(.eluuCream.opacity(0.6))
             }
 
             VStack(spacing: 12) {
-                Text("Connect Claude Code")
+                Text(travellerEnabled ? "Traveller Mode Enabled" : "Enable Traveller Mode")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(.eluuCream)
 
-                if claudeConnected {
-                    connectedInfoCard
-                } else {
-                    Text("We'll read your Claude Code credentials automatically. Make sure Claude Code is installed and you've logged in with `claude auth login`.")
-                        .font(.system(size: 14))
-                        .foregroundColor(.eluuCreamDim)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(4)
-                        .frame(maxWidth: 340)
-                }
+                Text(travellerEnabled
+                     ? "Your tokens will be refreshed in the cloud automatically."
+                     : "Let Eluu refresh your Claude tokens in the cloud. You can close this app and your credentials will stay fresh automatically.")
+                    .font(.system(size: 14))
+                    .foregroundColor(.eluuCreamDim)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
+                    .frame(maxWidth: 340)
             }
 
             if let error = errorMessage {
@@ -174,28 +339,26 @@ struct SetupView: View {
             Spacer()
 
             VStack(spacing: 12) {
-                if claudeConnected {
+                if travellerEnabled {
                     brandButton("Continue") {
-                        errorMessage = nil
-                        currentStep = 3
+                        currentStep = 4
                     }
                 } else {
-                    brandButton("Connect", isLoading: isLoading) {
-                        connectClaude()
+                    brandButton("Enable Traveller Mode", isLoading: isLoading) {
+                        enableTravellerMode()
                     }
                     .disabled(isLoading)
-                }
 
-                secondaryButton("Back") {
-                    errorMessage = nil
-                    claudeConnected = false
-                    currentStep = 1
+                    secondaryButton("Skip for Now") {
+                        errorMessage = nil
+                        currentStep = 4
+                    }
                 }
             }
         }
     }
 
-    // MARK: - Step 4: Success
+    // MARK: - Step 5: Success
 
     private var successStep: some View {
         VStack(spacing: 24) {
@@ -227,6 +390,11 @@ struct SetupView: View {
                     summaryRow(icon: "creditcard", label: "Subscription", value: sub)
                 }
                 summaryRow(icon: "arrow.triangle.2.circlepath", label: "Auto-sync", value: "Enabled")
+                summaryRow(
+                    icon: "cloud",
+                    label: "Traveller Mode",
+                    value: travellerEnabled ? "Enabled" : "Disabled"
+                )
             }
             .padding(16)
             .background(Color.eluuDarker)
@@ -239,39 +407,6 @@ struct SetupView: View {
                 onComplete()
             }
         }
-    }
-
-    // MARK: - Connected Info Card
-
-    private var connectedInfoCard: some View {
-        VStack(spacing: 8) {
-            if let email = claudeEmail {
-                HStack(spacing: 6) {
-                    Image(systemName: "person.circle")
-                        .font(.system(size: 12))
-                        .foregroundColor(.eluuGreen)
-                    Text(email)
-                        .font(.system(size: 13))
-                        .foregroundColor(.eluuCream)
-                }
-            }
-            if let sub = claudeSubscription {
-                HStack(spacing: 6) {
-                    Image(systemName: "creditcard")
-                        .font(.system(size: 12))
-                        .foregroundColor(.eluuGreen)
-                    Text(sub)
-                        .font(.system(size: 13))
-                        .foregroundColor(.eluuCream)
-                }
-            }
-            Text("Credentials found successfully")
-                .font(.system(size: 12))
-                .foregroundColor(.eluuGreen.opacity(0.8))
-        }
-        .padding(12)
-        .background(Color.eluuGreen.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - Summary Row
@@ -321,6 +456,16 @@ struct SetupView: View {
         errorMessage = nil
         isLoading = true
 
+        #if DEBUG
+        // Skip auth if credentials already exist (for testing onboarding flow)
+        if let existing = try? KeychainManager.shared.readEluuCredentials() {
+            signedInEmail = existing.email
+            isLoading = false
+            currentStep = 2
+            return
+        }
+        #endif
+
         Task {
             do {
                 let credentials = try await authManager.startAuth()
@@ -329,29 +474,59 @@ struct SetupView: View {
                 currentStep = 2
             } catch {
                 isLoading = false
-                errorMessage = "Sign in failed. Please try again."
+                errorMessage = "Sign in failed: \(error)"
             }
         }
     }
 
-    private func connectClaude() {
-        errorMessage = nil
+    private func depositAndAdvance() {
+        let creds: ClaudeOAuthData
+        switch installer.state {
+        case .credentialsFound(let c): creds = c
+        case .completed(let c): creds = c
+        default: return
+        }
+
+        claudeCredentials = creds
+        claudeSubscription = creds.subscriptionType
         isLoading = true
+        errorMessage = nil
 
         Task {
             do {
-                let creds = try KeychainManager.shared.readClaudeCodeCredentials()
-                claudeConnected = true
-                claudeSubscription = creds.subscriptionType
-                // Claude OAuth doesn't include an email directly; use the Eluu sign-in email if available
-                claudeEmail = signedInEmail
+                let eluuCreds = try KeychainManager.shared.readEluuCredentials()
+                try await APIClient.shared.deposit(
+                    accessToken: creds.accessToken,
+                    refreshToken: creds.refreshToken,
+                    expiresAt: creds.expiresAt,
+                    email: eluuCreds.email,
+                    authToken: eluuCreds.authToken
+                )
                 isLoading = false
-            } catch KeychainError.itemNotFound {
-                isLoading = false
-                errorMessage = "Claude Code not found. Please install Claude Code and run `claude auth login` first."
+                currentStep = 3
             } catch {
                 isLoading = false
-                errorMessage = "Failed to read credentials: \(error.localizedDescription)"
+                errorMessage = "Failed to sync credentials: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func enableTravellerMode() {
+        isLoading = true
+        errorMessage = nil
+
+        Task {
+            do {
+                let eluuCreds = try KeychainManager.shared.readEluuCredentials()
+                try await APIClient.shared.enableServerRefresh(authToken: eluuCreds.authToken)
+                travellerEnabled = true
+                isLoading = false
+                // Auto-advance after brief pause
+                try? await Task.sleep(for: .seconds(1))
+                currentStep = 4
+            } catch {
+                isLoading = false
+                errorMessage = "Failed to enable Traveller Mode: \(error.localizedDescription)"
             }
         }
     }

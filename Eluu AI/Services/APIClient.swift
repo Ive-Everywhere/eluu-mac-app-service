@@ -68,6 +68,15 @@ struct ConnectionStatus: Decodable {
     let refreshFailedAt: String?
 }
 
+struct ServerRefreshRequest: Encodable {
+    let enabled: Bool
+}
+
+struct ServerRefreshResult: Decodable {
+    let serverRefreshEnabled: Bool
+    let takenOver: Bool
+}
+
 final class APIClient {
     static let shared = APIClient()
 
@@ -182,6 +191,36 @@ final class APIClient {
             return apiResponse.data
         case 401:
             throw APIError.unauthorized
+        default:
+            throw APIError.serverError(httpResponse.statusCode)
+        }
+    }
+
+    /// Enable or disable server-side token refresh (Traveller Mode).
+    func enableServerRefresh(authToken: String) async throws {
+        let body = ServerRefreshRequest(enabled: true)
+
+        var request = URLRequest(url: URL(string: "\(baseURL)/api/users/me/claude-oauth/server-refresh")!)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try encoder.encode(body)
+
+        let (data, response) = try await performRequest(request)
+        let httpResponse = response as! HTTPURLResponse
+
+        switch httpResponse.statusCode {
+        case 200...299:
+            return  // success
+        case 401:
+            throw APIError.unauthorized
+        case 409:
+            return  // already enabled — treat as success
+        case 422:
+            let errorMsg = String(data: data, encoding: .utf8) ?? "Unknown"
+            throw APIError.validationFailed(errorMsg)
+        case 429:
+            throw APIError.rateLimited
         default:
             throw APIError.serverError(httpResponse.statusCode)
         }
