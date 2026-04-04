@@ -456,15 +456,13 @@ struct SetupView: View {
         errorMessage = nil
         isLoading = true
 
-        #if DEBUG
-        // Skip auth if credentials already exist (for testing onboarding flow)
+        // Skip auth if credentials already exist (e.g., user reset onboarding)
         if let existing = try? KeychainManager.shared.readEluuCredentials() {
             signedInEmail = existing.email
             isLoading = false
             currentStep = 2
             return
         }
-        #endif
 
         Task {
             do {
