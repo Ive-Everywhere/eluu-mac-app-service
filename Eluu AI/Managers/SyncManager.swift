@@ -112,6 +112,13 @@ final class SyncManager {
         let claudeCreds: ClaudeOAuthData
         do {
             claudeCreds = try KeychainManager.shared.readClaudeCodeCredentials()
+        } catch KeychainError.incompleteCredentials {
+            // Creds exist but are partial (e.g. empty refreshToken) — user is not
+            // fully logged in. Prompt re-login instead of depositing a token the
+            // server will reject with 400.
+            logger.warning("Claude Code credentials incomplete — prompting login")
+            viewModel.state = .tokenExpired
+            return
         } catch {
             logger.warning("No Claude Code credentials found: \(error.localizedDescription)")
             viewModel.state = .noClaudeCode
@@ -165,6 +172,11 @@ final class SyncManager {
             // Server took over between status check and deposit
             logger.info("Server refresh became active during deposit, switching to managed state")
             viewModel.state = .serverManaged(email: nil)
+        } catch APIError.badRequest(let msg) {
+            // Permanent: server rejected the payload (e.g. incomplete/expired token).
+            // Do NOT retry — surface re-login so we don't spin forever.
+            logger.error("Deposit rejected (400), not retrying: \(msg)")
+            viewModel.state = .tokenExpired
         } catch APIError.unauthorized {
             // Try to re-login with Firebase token to get a new session
             if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
@@ -225,12 +237,23 @@ final class SyncManager {
         do {
             claudeCreds = try KeychainManager.shared.readClaudeCodeCredentials()
         } catch {
-            logger.warning("No Claude Code credentials for recovery: \(error.localizedDescription)")
+            // Includes .incompleteCredentials — a partial token can't recover the server.
+            logger.warning("No usable Claude Code credentials for recovery: \(error.localizedDescription)")
             viewModel.state = .serverNeedsRecovery(email: status.claudeEmail)
             return
         }
 
-        // Deposit for recovery (skip expiry check — server needs fresh tokens regardless)
+        // Guard: never deposit an expired token. The server requires a future
+        // expiresAt and rejects stale tokens with 400; depositing one here was the
+        // original cause of the endless "retrying" loop. The user must use Claude
+        // Code locally (which refreshes the token) before we can recover.
+        if claudeCreds.isExpired {
+            logger.info("Recovery: local Claude token expired, cannot deposit — prompting login")
+            viewModel.state = .tokenExpired
+            return
+        }
+
+        // Deposit for recovery (credentials are complete and unexpired)
         viewModel.state = .syncing
 
         do {
@@ -258,6 +281,10 @@ final class SyncManager {
             // Server took over between status check and deposit
             logger.info("Server refresh became active during recovery deposit")
             viewModel.state = .serverManaged(email: nil)
+        } catch APIError.badRequest(let msg) {
+            // Permanent: server rejected the payload. Don't retry — prompt re-login.
+            logger.error("Recovery deposit rejected (400), not retrying: \(msg)")
+            viewModel.state = .tokenExpired
         } catch APIError.unauthorized {
             if let newSessionToken = await APIClient.shared.login(firebaseToken: eluuCreds.firebaseToken) {
                 logger.info("Session expired during recovery, obtained new session token — will retry next cycle")
