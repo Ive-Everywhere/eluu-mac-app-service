@@ -3,6 +3,7 @@ import Foundation
 enum APIError: LocalizedError {
     case unauthorized       // 401 — Firebase token expired
     case rateLimited        // 429
+    case badRequest(String) // 400 — invalid payload (e.g. empty/expired token); permanent
     case validationFailed(String)  // 422
     case serverRefreshActive   // 409 — server is managing tokens
     case serverError(Int)   // 5xx
@@ -12,6 +13,7 @@ enum APIError: LocalizedError {
         switch self {
         case .unauthorized: return "Authentication expired. Please sign in again."
         case .rateLimited: return "Too many requests. Will retry shortly."
+        case .badRequest(let msg): return "Invalid credentials (400): \(msg)"
         case .validationFailed(let msg): return "Validation error: \(msg)"
         case .serverRefreshActive: return "Server is managing token refresh. Deposit skipped."
         case .serverError(let code): return "Server error (\(code))"
@@ -22,7 +24,7 @@ enum APIError: LocalizedError {
     var isTransient: Bool {
         switch self {
         case .rateLimited, .serverError, .networkError: return true
-        case .unauthorized, .validationFailed, .serverRefreshActive: return false
+        case .unauthorized, .badRequest, .validationFailed, .serverRefreshActive: return false
         }
     }
 }
@@ -163,6 +165,9 @@ final class APIClient {
         switch httpResponse.statusCode {
         case 200...299:
             return
+        case 400:
+            let errorMsg = String(data: data, encoding: .utf8) ?? "Unknown"
+            throw APIError.badRequest(errorMsg)
         case 401:
             throw APIError.unauthorized
         case 409:

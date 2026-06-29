@@ -114,16 +114,42 @@ final class ClaudeCodeInstaller {
         }
     }
 
-    /// Check hardcoded paths only (no Process spawn, safe on MainActor).
-    private func findClaudeBinaryFast() -> String? {
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(homeDir)/.claude/bin/claude",
-            "/usr/local/bin/claude",
-            "/opt/homebrew/bin/claude"
+    /// All known absolute install locations for the `claude` binary, across every
+    /// install method. Checked via `FileManager` so detection does NOT depend on the
+    /// process PATH — GUI apps launched from Finder/Dock don't inherit the user's
+    /// interactive shell PATH, which is why PATH/`which`-based detection failed on
+    /// machines where Claude Code is installed only under `~/.local/bin` (native
+    /// installer) and that dir isn't on the app's PATH.
+    nonisolated private static func binaryCandidates() -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var candidates = [
+            "\(home)/.local/bin/claude",        // native installer (primary symlink)
+            "/opt/homebrew/bin/claude",         // Homebrew (Apple Silicon) / brew node npm-global
+            "/usr/local/bin/claude",            // Homebrew (Intel) / default npm global
+            "\(home)/.npm-global/bin/claude",   // npm global with custom prefix
+            "\(home)/.claude/local/claude",     // legacy local install
+            "\(home)/.claude/bin/claude",       // legacy
         ]
 
-        for path in candidates {
+        // nvm: ~/.nvm/versions/node/<version>/bin/claude
+        let nvmBase = "\(home)/.nvm/versions/node"
+        if let nodes = try? FileManager.default.contentsOfDirectory(atPath: nvmBase) {
+            for node in nodes { candidates.append("\(nvmBase)/\(node)/bin/claude") }
+        }
+
+        // Native versioned binaries, in case the ~/.local/bin symlink is missing/broken:
+        // ~/.local/share/claude/versions/<version>
+        let versionsBase = "\(home)/.local/share/claude/versions"
+        if let versions = try? FileManager.default.contentsOfDirectory(atPath: versionsBase) {
+            for v in versions { candidates.append("\(versionsBase)/\(v)") }
+        }
+
+        return candidates
+    }
+
+    /// Check known absolute paths only (no Process spawn, safe on MainActor).
+    private func findClaudeBinaryFast() -> String? {
+        for path in Self.binaryCandidates() {
             if FileManager.default.isExecutableFile(atPath: path) {
                 return path
             }
@@ -131,16 +157,9 @@ final class ClaudeCodeInstaller {
         return nil
     }
 
-    /// Find claude binary via login shell `which`. Called from detached tasks.
+    /// Find claude binary via known paths, then login shell `which`. Called from detached tasks.
     nonisolated private static func whichClaude() -> String? {
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(homeDir)/.claude/bin/claude",
-            "/usr/local/bin/claude",
-            "/opt/homebrew/bin/claude"
-        ]
-
-        for path in candidates {
+        for path in binaryCandidates() {
             if FileManager.default.isExecutableFile(atPath: path) {
                 return path
             }
