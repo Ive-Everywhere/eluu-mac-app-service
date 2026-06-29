@@ -78,7 +78,15 @@ jobs:
 
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          # Don't hardcode an Xcode version — GitHub removes older ones from the
+          # runner image over time (Xcode_16.4 was dropped, which broke this step).
+          # Prefer the default symlink, else fall back to the highest installed Xcode.
+          DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+          if [ ! -d "$DEV_DIR" ]; then
+            DEV_DIR="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)/Contents/Developer"
+          fi
+          echo "Using Xcode at: $DEV_DIR"
+          sudo xcode-select -s "$DEV_DIR"
           xcodebuild -version
 
       - name: Resolve SPM dependencies
