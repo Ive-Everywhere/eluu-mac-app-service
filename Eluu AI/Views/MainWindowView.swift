@@ -5,6 +5,10 @@ struct MainWindowView: View {
     var authManager: AuthManager
     var syncManager: SyncManager
 
+    // On-prem deployment
+    @State private var showOnPremField = false
+    @State private var onPremToken = AppEnvironment.onPremToken ?? ""
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -78,12 +82,7 @@ struct MainWindowView: View {
                         title: "Session Expired",
                         message: "Please sign in again."
                     ) {
-                        brandButton("Sign in to Eluu") {
-                            Task {
-                                _ = try? await authManager.startAuth()
-                                syncManager.startSyncing(viewModel: viewModel)
-                            }
-                        }
+                        signInSection
                     }
                 case .networkError(let count):
                     statusView(
@@ -137,14 +136,77 @@ struct MainWindowView: View {
                 .foregroundColor(.eluuCreamDim)
                 .multilineTextAlignment(.center)
 
+            signInSection
+                .frame(maxWidth: 240)
+            Spacer()
+        }
+    }
+
+    // MARK: - Sign In (shared by signed-out and auth-error views)
+
+    private var trimmedOnPremToken: String {
+        onPremToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var signInSection: some View {
+        VStack(spacing: 10) {
+            if showOnPremField {
+                onPremTokenField
+            }
+
             brandButton("Sign in to Eluu") {
-                Task {
-                    _ = try? await authManager.startAuth()
-                    syncManager.startSyncing(viewModel: viewModel)
+                startSignIn()
+            }
+
+            Button {
+                showOnPremField.toggle()
+            } label: {
+                Text(showOnPremField ? "Use eluu.ai instead" : "Using an on-premise deployment?")
+                    .font(.system(size: 12))
+                    .foregroundColor(.eluuCreamDim)
+                    .underline()
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var onPremTokenField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("On-prem token (e.g. testmu)", text: $onPremToken)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(.eluuCream)
+                .padding(10)
+                .background(Color.eluuDarker)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            if !trimmedOnPremToken.isEmpty {
+                if AppEnvironment.isValidOnPremToken(trimmedOnPremToken) {
+                    Text("Signs in via \(trimmedOnPremToken)-app.eluu.ai")
+                        .font(.system(size: 11))
+                        .foregroundColor(.eluuCreamDim)
+                } else {
+                    Text("Lowercase letters, numbers, hyphens only")
+                        .font(.system(size: 11))
+                        .foregroundColor(.eluuOrange)
                 }
             }
-            .frame(maxWidth: 240)
-            Spacer()
+        }
+    }
+
+    private func startSignIn() {
+        // Route auth to the on-prem deployment when a token is entered;
+        // otherwise make sure we're not still pinned to one.
+        if showOnPremField, !trimmedOnPremToken.isEmpty {
+            guard AppEnvironment.isValidOnPremToken(trimmedOnPremToken) else { return }
+            EnvironmentManager.shared.activateOnPrem(token: trimmedOnPremToken)
+        } else {
+            EnvironmentManager.shared.resetIfOnPrem()
+        }
+
+        Task {
+            _ = try? await authManager.startAuth()
+            syncManager.startSyncing(viewModel: viewModel)
         }
     }
 

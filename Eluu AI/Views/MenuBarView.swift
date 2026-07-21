@@ -24,6 +24,10 @@ struct MenuBarView: View {
     @State private var showEnvironmentPicker = false
     private let secretTapThreshold = 5
 
+    // On-prem deployment
+    @State private var showOnPremField = false
+    @State private var onPremToken = AppEnvironment.onPremToken ?? ""
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -129,7 +133,7 @@ struct MenuBarView: View {
             .padding(.top, 4)
 
             HStack(spacing: 6) {
-                ForEach(AppEnvironment.allCases, id: \.self) { env in
+                ForEach(AppEnvironment.allCases.filter { $0 != .onPrem || AppEnvironment.onPremToken != nil }, id: \.self) { env in
                     Button {
                         EnvironmentManager.shared.current = env
                         // Re-sync with new environment
@@ -204,15 +208,78 @@ struct MenuBarView: View {
                 }
             }
 
+            signInSection
+        }
+    }
+
+    // MARK: - Sign In (shared by signed-out and auth-error views)
+
+    private var trimmedOnPremToken: String {
+        onPremToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var signInSection: some View {
+        VStack(spacing: 8) {
+            if showOnPremField {
+                onPremTokenField
+            }
+
             brandButton("Sign in to Eluu") {
-                Task {
-                    do {
-                        _ = try await authManager.startAuth()
-                        syncManager.startSyncing(viewModel: viewModel)
-                    } catch {
-                        print("Auth failed: \(error)")
-                    }
+                startSignIn()
+            }
+
+            Button {
+                showOnPremField.toggle()
+            } label: {
+                Text(showOnPremField ? "Use eluu.ai instead" : "Using an on-premise deployment?")
+                    .font(.system(size: 11))
+                    .foregroundColor(.eluuCreamDim)
+                    .underline()
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var onPremTokenField: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("On-prem token (e.g. testmu)", text: $onPremToken)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(.eluuCream)
+                .padding(8)
+                .background(Color.eluuDarker)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            if !trimmedOnPremToken.isEmpty {
+                if AppEnvironment.isValidOnPremToken(trimmedOnPremToken) {
+                    Text("Signs in via \(trimmedOnPremToken)-app.eluu.ai")
+                        .font(.system(size: 10))
+                        .foregroundColor(.eluuCreamDim)
+                } else {
+                    Text("Lowercase letters, numbers, hyphens only")
+                        .font(.system(size: 10))
+                        .foregroundColor(.eluuOrange)
                 }
+            }
+        }
+    }
+
+    private func startSignIn() {
+        // Route auth to the on-prem deployment when a token is entered;
+        // otherwise make sure we're not still pinned to one.
+        if showOnPremField, !trimmedOnPremToken.isEmpty {
+            guard AppEnvironment.isValidOnPremToken(trimmedOnPremToken) else { return }
+            EnvironmentManager.shared.activateOnPrem(token: trimmedOnPremToken)
+        } else {
+            EnvironmentManager.shared.resetIfOnPrem()
+        }
+
+        Task {
+            do {
+                _ = try await authManager.startAuth()
+                syncManager.startSyncing(viewModel: viewModel)
+            } catch {
+                print("Auth failed: \(error)")
             }
         }
     }
@@ -282,6 +349,10 @@ struct MenuBarView: View {
 
                     if let email = email {
                         infoRow(icon: "person.circle", text: email)
+                    }
+
+                    if EnvironmentManager.shared.current == .onPrem, let token = AppEnvironment.onPremToken {
+                        infoRow(icon: "building.2", text: "On-prem: \(token)")
                     }
 
                     if let subscription = subscription {
@@ -365,16 +436,7 @@ struct MenuBarView: View {
                 }
             }
 
-            brandButton("Sign in to Eluu") {
-                Task {
-                    do {
-                        _ = try await authManager.startAuth()
-                        syncManager.startSyncing(viewModel: viewModel)
-                    } catch {
-                        print("Auth failed: \(error)")
-                    }
-                }
-            }
+            signInSection
         }
     }
 

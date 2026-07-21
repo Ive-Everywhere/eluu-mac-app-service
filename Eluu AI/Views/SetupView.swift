@@ -23,6 +23,10 @@ struct SetupView: View {
     // Traveller Mode
     @State private var travellerEnabled = false
 
+    // On-prem deployment
+    @State private var showOnPremField = false
+    @State private var onPremToken = AppEnvironment.onPremToken ?? ""
+
     private let totalSteps = 5
 
     var body: some View {
@@ -127,14 +131,58 @@ struct SetupView: View {
             Spacer()
 
             VStack(spacing: 12) {
+                if showOnPremField {
+                    onPremTokenField
+                }
+
                 brandButton("Sign In with Google", isLoading: isLoading) {
                     signIn()
                 }
                 .disabled(isLoading)
 
+                Button {
+                    showOnPremField.toggle()
+                } label: {
+                    Text(showOnPremField ? "Use eluu.ai instead" : "Using an on-premise deployment?")
+                        .font(.system(size: 12))
+                        .foregroundColor(.eluuCreamDim)
+                        .underline()
+                }
+                .buttonStyle(.plain)
+
                 secondaryButton("Back") {
                     errorMessage = nil
                     currentStep = 0
+                }
+            }
+        }
+    }
+
+    // MARK: - On-Prem Token Field
+
+    private var trimmedOnPremToken: String {
+        onPremToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var onPremTokenField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("On-prem token (e.g. testmu)", text: $onPremToken)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(.eluuCream)
+                .padding(10)
+                .background(Color.eluuDarker)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            if !trimmedOnPremToken.isEmpty {
+                if AppEnvironment.isValidOnPremToken(trimmedOnPremToken) {
+                    Text("Will sign in via \(trimmedOnPremToken)-app.eluu.ai")
+                        .font(.system(size: 11))
+                        .foregroundColor(.eluuCreamDim)
+                } else {
+                    Text("Use lowercase letters, numbers and hyphens only")
+                        .font(.system(size: 11))
+                        .foregroundColor(.eluuOrange)
                 }
             }
         }
@@ -454,10 +502,25 @@ struct SetupView: View {
 
     private func signIn() {
         errorMessage = nil
+
+        // Route auth to the on-prem deployment when a token is entered;
+        // otherwise make sure we're not still pinned to one.
+        if showOnPremField, !trimmedOnPremToken.isEmpty {
+            guard AppEnvironment.isValidOnPremToken(trimmedOnPremToken) else {
+                errorMessage = "Invalid on-prem token. Use lowercase letters, numbers and hyphens."
+                return
+            }
+            EnvironmentManager.shared.activateOnPrem(token: trimmedOnPremToken)
+        } else {
+            EnvironmentManager.shared.resetIfOnPrem()
+        }
+
         isLoading = true
 
-        // Skip auth if credentials already exist (e.g., user reset onboarding)
-        if let existing = try? KeychainManager.shared.readEluuCredentials() {
+        // Skip auth if credentials already exist (e.g., user reset onboarding) —
+        // but not when targeting on-prem, whose API won't accept old credentials.
+        if EnvironmentManager.shared.current != .onPrem,
+           let existing = try? KeychainManager.shared.readEluuCredentials() {
             signedInEmail = existing.email
             isLoading = false
             currentStep = 2
