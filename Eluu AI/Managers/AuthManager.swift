@@ -179,8 +179,9 @@ final class AuthManager {
         listener = nil
     }
 
-    /// Sign out: clear stored credentials.
+    /// Sign out: clear stored credentials and unpin any on-prem deployment.
     func signOut() {
         KeychainManager.shared.deleteEluuCredentials()
+        EnvironmentManager.shared.resetIfOnPrem()
     }
 }
