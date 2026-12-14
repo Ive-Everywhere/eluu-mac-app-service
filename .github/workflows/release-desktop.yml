@@ -1,0 +1,118 @@
+# Signs and publishes Eluu Desktop. Its source is private, so it is built elsewhere and
+# uploaded here as a draft release. See docs/eluu-desktop-releases.md.
+name: Release Eluu Desktop
+
+# Runs only when desktop-release.json changes on devices-main.
+on:
+  push:
+    branches: [devices-main]
+    paths: [desktop-release.json]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  ELUU_UPDATE_PUBKEY: ${{ vars.ELUU_UPDATE_PUBKEY }}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      step: ${{ steps.read.outputs.step }}
+      version: ${{ steps.read.outputs.version }}
+      sha256: ${{ steps.read.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: read
+        run: ./scripts/read-desktop-release.sh desktop-release.json >> "$GITHUB_OUTPUT"
+
+  sign:
+    needs: request
+    if: needs.request.outputs.step == 'sign'
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.request.outputs.version }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install minisign
+        run: brew install minisign
+
+      - name: Download the unsigned build
+        env:
+          SHA256: ${{ needs.request.outputs.sha256 }}
+        run: |
+          [[ "$(gh release view "desktop-v$VERSION" --json isDraft -q .isDraft)" == "true" ]] ||
+            { echo "::error::desktop-v$VERSION is not a draft."; exit 1; }
+          gh release download "desktop-v$VERSION" -p unsigned.zip --dir "$RUNNER_TEMP"
+          echo "$SHA256  $RUNNER_TEMP/unsigned.zip" | shasum -a 256 -c -
+
+      - name: Import the signing certificate
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -T /usr/bin/codesign \
+            -t cert -f pkcs12 -k "$KEYCHAIN" >/dev/null
+          rm "$RUNNER_TEMP/cert.p12"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize and package
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ELUU_UPDATE_KEY: ${{ secrets.ELUU_UPDATE_KEY }}
+          ELUU_UPDATE_KEY_PASSWORD: ${{ secrets.ELUU_UPDATE_KEY_PASSWORD }}
+        run: ./scripts/sign-desktop.sh "$VERSION" "$RUNNER_TEMP/unsigned.zip" "$RUNNER_TEMP/signed"
+
+      - name: Replace the unsigned build in the draft
+        run: |
+          gh release upload "desktop-v$VERSION" "$RUNNER_TEMP"/signed/* --clobber
+          gh release delete-asset "desktop-v$VERSION" unsigned.zip --yes
+
+      - name: Remove the signing certificate
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+  publish:
+    needs: request
+    if: needs.request.outputs.step == 'publish'
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.request.outputs.version }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install minisign
+        run: brew install minisign
+      - name: Publish
+        run: ./scripts/publish-desktop.sh "$VERSION"
