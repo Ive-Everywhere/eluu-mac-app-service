@@ -2,23 +2,14 @@
 # uploaded here as a draft release. See docs/eluu-desktop-releases.md.
 name: Release Eluu Desktop
 
+# Runs only when desktop-release.json changes on devices-main.
 on:
-  workflow_dispatch:
-    inputs:
-      step:
-        description: Sign a draft, or publish a signed draft
-        type: choice
-        options: [sign, publish]
-        required: true
-      version:
-        description: Version, such as 0.9.0
-        required: true
-      sha256:
-        description: SHA-256 of the unsigned build (sign only)
-        required: false
+  push:
+    branches: [devices-main]
+    paths: [desktop-release.json]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-desktop
@@ -27,13 +18,31 @@ concurrency:
 env:
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
-  VERSION: ${{ inputs.version }}
   ELUU_UPDATE_PUBKEY: ${{ vars.ELUU_UPDATE_PUBKEY }}
 
 jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      step: ${{ steps.read.outputs.step }}
+      version: ${{ steps.read.outputs.version }}
+      sha256: ${{ steps.read.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: read
+        run: ./scripts/read-desktop-release.sh desktop-release.json >> "$GITHUB_OUTPUT"
+
   sign:
-    if: inputs.step == 'sign' && github.ref == 'refs/heads/main'
+    needs: request
+    if: needs.request.outputs.step == 'sign'
     runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.request.outputs.version }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -45,10 +54,8 @@ jobs:
 
       - name: Download the unsigned build
         env:
-          SHA256: ${{ inputs.sha256 }}
+          SHA256: ${{ needs.request.outputs.sha256 }}
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid version."; exit 1; }
-          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid SHA-256."; exit 1; }
           [[ "$(gh release view "desktop-v$VERSION" --json isDraft -q .isDraft)" == "true" ]] ||
             { echo "::error::desktop-v$VERSION is not a draft."; exit 1; }
           gh release download "desktop-v$VERSION" -p unsigned.zip --dir "$RUNNER_TEMP"
@@ -93,8 +100,13 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
   publish:
-    if: inputs.step == 'publish' && github.ref == 'refs/heads/main'
+    needs: request
+    if: needs.request.outputs.step == 'publish'
     runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.request.outputs.version }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

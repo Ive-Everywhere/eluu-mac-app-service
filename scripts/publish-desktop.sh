@@ -42,7 +42,7 @@ cmp "$work/public" "$work/$ARCHIVE" || fail "The public download does not match.
 
 # Last, so installed apps only hear about files they can already download.
 gh release view "$FEED_TAG" >/dev/null 2>&1 ||
-  gh release create "$FEED_TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+  gh release create "$FEED_TAG" --target main --prerelease --latest=false \
     --title "Eluu Desktop update feed" \
     --notes "Used by Eluu Desktop to find updates. Don't delete it. Installers are in the desktop-v releases."
 gh release upload "$FEED_TAG" "$work/latest.json" --clobber
