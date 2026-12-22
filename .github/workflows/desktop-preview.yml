@@ -201,6 +201,8 @@ jobs:
         working-directory: src/eluu-desktop
         env:
           ELUU_EDITION: preview
+          # Hosted runners can't grant Screen Recording; the five tests that drive real apps skip only then.
+          ELUU_TESTS_WITHOUT_SCREEN: "1"
           ELUU_NOTARY_PROFILE: eluu-notary
           ELUU_UPDATE_ENDPOINT: https://github.com/Ive-Everywhere/eluu-mac-app-service/releases/download/desktop-preview-feed/latest.json
           ELUU_UPDATE_PUBKEY: ${{ vars.ELUU_PREVIEW_UPDATE_PUBKEY }}
