@@ -1,0 +1,411 @@
+# Builds, signs and notarizes Eluu Desktop Preview for macOS from the private
+# eluu-devices repository, then drafts its releases here. It never publishes:
+# the owner publishes desktop-preview-v<version> first and desktop-preview-feed
+# last, after the final acceptance checks in eluu-desktop/RELEASE.md.
+#
+# This repository is public, so its logs are too. Build and test output stays
+# in a file on the runner and only a pass/fail summary is printed. No cache is
+# used, so no build product of the private source outlives the run except the
+# signed app itself.
+name: Eluu Desktop Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: eluu-devices git ref to build
+        required: true
+        default: feat/device-beta
+      version:
+        description: App version (MAJOR.MINOR.PATCH), as in package.json, Cargo.toml and tauri.conf.json
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: desktop-preview
+  cancel-in-progress: false
+
+env:
+  RELEASE_REPO: Ive-Everywhere/eluu-mac-app-service
+  FEED_TAG: desktop-preview-feed
+  RUST_TOOLCHAIN: 1.96.0
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  preflight:
+    name: Check version and release
+    if: github.repository == 'Ive-Everywhere/eluu-mac-app-service'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check the version and that no release has it yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Version must be MAJOR.MINOR.PATCH."; exit 1; }
+          tag="desktop-preview-v$VERSION"
+          if gh api "repos/$RELEASE_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists. Releases are never replaced."; exit 1
+          fi
+          if gh api "repos/$RELEASE_REPO/releases/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Releases are never replaced."; exit 1
+          fi
+          echo "Building Eluu Desktop Preview $VERSION as $tag."
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions: {}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            platform: darwin-aarch64
+          - arch: x86_64
+            runner: macos-15-intel
+            platform: darwin-x86_64
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Check the runner
+        run: |
+          [[ "$(uname -m)" == "$ARCH" ]] || { echo "::error::Expected a $ARCH runner, got $(uname -m)."; exit 1; }
+          sw_vers -productVersion
+
+      - name: Check out eluu-devices
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Ive-Everywhere/eluu-devices
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.ELUU_DEVICES_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - name: Check the version matches the source
+        working-directory: src/eluu-desktop
+        run: |
+          package=$(/usr/bin/plutil -extract version raw -o - package.json)
+          tauri=$(/usr/bin/plutil -extract version raw -o - src-tauri/tauri.conf.json)
+          cargo=$(awk '/^\[/{section=$0} section=="[package]" && /^version *=/{gsub(/[" ]/,"",$0); sub(/^version=/,"",$0); print; exit}' src-tauri/Cargo.toml)
+          for found in "package.json=$package" "tauri.conf.json=$tauri" "Cargo.toml=$cargo"; do
+            [[ "${found#*=}" == "$VERSION" ]] || { echo "::error::${found%%=*} has version ${found#*=}, not $VERSION."; exit 1; }
+          done
+          git rev-parse HEAD > "$RUNNER_TEMP/source-$ARCH.txt"
+          echo "Source version $VERSION matches."
+
+      - name: Check the release configuration
+        env:
+          HAS_DEVELOPER_ID: ${{ secrets.DEVELOPER_ID_CERT_P12 != '' && secrets.DEVELOPER_ID_CERT_PASSWORD != '' }}
+          HAS_NOTARY: ${{ secrets.APPLE_ID != '' && secrets.APPLE_ID_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+          HAS_UPDATE_KEY: ${{ secrets.ELUU_PREVIEW_UPDATE_KEY != '' && secrets.ELUU_PREVIEW_UPDATE_KEY_PASSWORD != '' }}
+          HAS_UPDATE_PUBKEY: ${{ vars.ELUU_PREVIEW_UPDATE_PUBKEY != '' }}
+          HAS_STANDARD_PUBKEY: ${{ vars.ELUU_UPDATE_PUBKEY != '' }}
+        run: |
+          missing=()
+          [[ "$HAS_DEVELOPER_ID" == true ]] || missing+=("DEVELOPER_ID_CERT_P12/DEVELOPER_ID_CERT_PASSWORD")
+          [[ "$HAS_NOTARY" == true ]] || missing+=("APPLE_ID/APPLE_ID_PASSWORD/APPLE_TEAM_ID")
+          [[ "$HAS_UPDATE_KEY" == true ]] || missing+=("ELUU_PREVIEW_UPDATE_KEY/ELUU_PREVIEW_UPDATE_KEY_PASSWORD")
+          [[ "$HAS_UPDATE_PUBKEY" == true ]] || missing+=("variable ELUU_PREVIEW_UPDATE_PUBKEY")
+          [[ "$HAS_STANDARD_PUBKEY" == true ]] || missing+=("variable ELUU_UPDATE_PUBKEY")
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing ${missing[*]}. Run setup-preview-release.sh first."; exit 1
+          fi
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Install Node 22
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install minisign
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install --quiet minisign
+          minisign -v
+
+      - name: Enable Gatekeeper
+        # release.sh requires Gatekeeper assessments, and checks the signed app with them.
+        run: |
+          if [[ "$(spctl --status)" != "assessments enabled" ]]; then
+            sudo spctl --global-enable
+          fi
+          spctl --status
+
+      - name: Prepare the signing keychain and notary profile
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          umask 077
+          KEYCHAIN_PATH="$RUNNER_TEMP/eluu-signing.keychain-db"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          keychain_password=$(openssl rand -base64 32)
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+
+          cert="$RUNNER_TEMP/developer-id.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$cert"
+          security import "$cert" -k "$KEYCHAIN_PATH" -P "$CERT_PASSWORD" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          rm -P "$cert"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$KEYCHAIN_PATH" >/dev/null
+
+          # This keychain first in the search list, and the job's default.
+          existing=()
+          while IFS= read -r line; do
+            line=${line#"${line%%[![:space:]]*}"}
+            line=${line//\"/}
+            if [[ -n "$line" && "$line" != "$KEYCHAIN_PATH" ]]; then existing+=("$line"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing[@]}"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          xcrun notarytool store-credentials eluu-notary --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_ID_PASSWORD" --keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 ||
+            { echo "::error::Could not save the notary profile. Check APPLE_ID, APPLE_ID_PASSWORD and APPLE_TEAM_ID."; exit 1; }
+
+          identities=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" |
+            sed -nE 's/^ *[0-9]+\) [0-9A-F]{40} "(Developer ID Application: .+ \([A-Z0-9]{10}\))"$/\1/p')
+          [[ -n "$identities" && "$(printf '%s\n' "$identities" | wc -l | tr -d ' ')" == 1 ]] ||
+            { echo "::error::Expected exactly one Developer ID Application identity in the certificate."; exit 1; }
+          echo "APPLE_SIGNING_IDENTITY=$identities" >> "$GITHUB_ENV"
+          echo "Signing keychain and notary profile ready."
+
+      - name: Build, sign and notarize (release.sh)
+        working-directory: src/eluu-desktop
+        env:
+          ELUU_EDITION: preview
+          ELUU_NOTARY_PROFILE: eluu-notary
+          ELUU_UPDATE_ENDPOINT: https://github.com/Ive-Everywhere/eluu-mac-app-service/releases/download/desktop-preview-feed/latest.json
+          ELUU_UPDATE_PUBKEY: ${{ vars.ELUU_PREVIEW_UPDATE_PUBKEY }}
+          ELUU_STANDARD_UPDATE_PUBKEY: ${{ vars.ELUU_UPDATE_PUBKEY }}
+        run: |
+          unset ELUU_LOCAL_WEB ELUU_LOCAL_GATEWAY
+          export ELUU_NOTARY_KEYCHAIN="$KEYCHAIN_PATH"
+          log="$RUNNER_TEMP/release.log"
+          status=0
+          ./release.sh "$VERSION" > "$log" 2>&1 || status=$?
+          # Summary lines only: test totals, failing test names, release checks,
+          # Apple verdicts and the digest. No compiler output, which quotes source.
+          grep -E \
+            -e '^(# |ℹ )(tests|pass|fail|cancelled) [0-9]+$' \
+            -e '^ *not ok [0-9]+ ' \
+            -e '^test result: ' \
+            -e '^test .* \.\.\. FAILED$' \
+            -e '^error: (could not compile|test failed|[0-9]+ target failed)' \
+            -e '^Bundled agent passed' \
+            -e '^Release blocked\.' \
+            -e '^Building a manual-update DMG' \
+            -e '^Set ELUU_STANDARD_UPDATE_PUBKEY' \
+            -e '"status" *: *"' \
+            -e 'The (staple and )?validate action worked' \
+            -e ': (accepted|rejected)$' \
+            -e '^source=' \
+            -e '^hdiutil: .*failed' \
+            -e '^[0-9a-f]{64}  ' \
+            "$log" || true
+          if (( status != 0 )); then
+            echo "::error::release.sh failed ($status). The full log stays on the runner; reproduce locally for details."
+            exit "$status"
+          fi
+          echo "release.sh passed."
+
+      - name: Make the signed update archive
+        env:
+          UPDATE_KEY: ${{ secrets.ELUU_PREVIEW_UPDATE_KEY }}
+          UPDATE_KEY_PASSWORD: ${{ secrets.ELUU_PREVIEW_UPDATE_KEY_PASSWORD }}
+          UPDATE_PUBKEY: ${{ vars.ELUU_PREVIEW_UPDATE_PUBKEY }}
+        run: |
+          umask 077
+          dmg="$GITHUB_WORKSPACE/src/out/releases/Eluu-Desktop-Preview-$VERSION-macos-$ARCH.dmg"
+          test -f "$dmg"
+          dist="$RUNNER_TEMP/dist"
+          mount="$RUNNER_TEMP/preview-mount"
+          mkdir -p "$dist" "$mount"
+          cd "$dist"
+          /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" >/dev/null
+          echo "$mount" > "$RUNNER_TEMP/mounted"
+
+          # As UPDATES.md "Publish only the finished app", with the Preview's names.
+          app="$mount/Eluu Desktop Preview.app"
+          test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "$VERSION"
+          test "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = ai.eluu.desktop.preview
+          /usr/bin/codesign --verify --deep --strict "$app"
+          /usr/bin/xcrun stapler validate "$app" >/dev/null
+          case "$(/usr/bin/lipo -archs "$app/Contents/MacOS/eluu-desktop-preview")" in
+            arm64) platform=darwin-aarch64 ;;
+            x86_64) platform=darwin-x86_64 ;;
+            *) echo "::error::Unexpected architecture."; exit 1 ;;
+          esac
+          test "$platform" = "$PLATFORM"
+          archive="Eluu-Desktop-Preview-$VERSION-$platform.app.tar.gz"
+          test ! -e "$archive"
+          COPYFILE_DISABLE=1 /usr/bin/tar -czf "$archive" -C "$mount" 'Eluu Desktop Preview.app'
+          /usr/bin/hdiutil detach "$mount" -quiet
+          rm -f "$RUNNER_TEMP/mounted"
+
+          key="$RUNNER_TEMP/preview-update.key"
+          pub="$RUNNER_TEMP/preview-update.pub"
+          printf '%s\n' "$UPDATE_KEY" > "$key"
+          printf '%s' "$UPDATE_PUBKEY" | /usr/bin/base64 -D > "$pub"
+          printf '%s\n' "$UPDATE_KEY_PASSWORD" |
+            minisign -Sm "$archive" -s "$key" -t "version:$VERSION" >/dev/null 2>&1 ||
+            { rm -P "$key"; echo "::error::minisign could not sign with the Preview key."; exit 1; }
+          rm -P "$key"
+          minisign -Vm "$archive" -p "$pub" >/dev/null
+          test "$(minisign -VQm "$archive" -p "$pub")" = "version:$VERSION"
+          /usr/bin/base64 -i "$archive.minisig" | tr -d '\n' > "$archive.sig"
+          rm -f "$archive.minisig"
+
+          # The archive extracts to an app that still passes Apple's checks.
+          fresh=$(mktemp -d "$RUNNER_TEMP/extract.XXXXXX")
+          /usr/bin/tar -xzf "$archive" -C "$fresh"
+          /usr/bin/codesign --verify --deep --strict "$fresh/Eluu Desktop Preview.app"
+          /usr/bin/xcrun stapler validate "$fresh/Eluu Desktop Preview.app" >/dev/null
+          /usr/sbin/spctl --assess --type execute --ignore-cache "$fresh/Eluu Desktop Preview.app"
+          rm -rf "$fresh"
+
+          cp "$dmg" "$RUNNER_TEMP/source-$ARCH.txt" .
+          /usr/bin/shasum -a 256 ./*.dmg ./*.tar.gz
+          echo "Signed $archive for $platform."
+
+      - name: Upload build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preview-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Clean up keychain and keys
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/mounted" ]]; then
+            /usr/bin/hdiutil detach "$(cat "$RUNNER_TEMP/mounted")" -force -quiet || true
+          fi
+          security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null || true
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -P -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/preview-update.key" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/preview-update.pub" "$RUNNER_TEMP/release.log"
+          rm -rf "$GITHUB_WORKSPACE/src"
+
+  release:
+    name: Draft releases
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Ive-Everywhere/eluu-mac-app-service
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: preview-*
+          path: assets
+          merge-multiple: true
+
+      - name: Check the builds
+        working-directory: assets
+        run: |
+          sha_arm=$(cat source-arm64.txt)
+          sha_intel=$(cat source-x86_64.txt)
+          [[ "$sha_arm" == "$sha_intel" ]] || { echo "::error::The two architectures were built from different commits."; exit 1; }
+          echo "SOURCE_SHA=$sha_arm" >> "$GITHUB_ENV"
+          for name in \
+            "Eluu-Desktop-Preview-$VERSION-macos-arm64.dmg" \
+            "Eluu-Desktop-Preview-$VERSION-macos-x86_64.dmg" \
+            "Eluu-Desktop-Preview-$VERSION-darwin-aarch64.app.tar.gz" \
+            "Eluu-Desktop-Preview-$VERSION-darwin-aarch64.app.tar.gz.sig" \
+            "Eluu-Desktop-Preview-$VERSION-darwin-x86_64.app.tar.gz" \
+            "Eluu-Desktop-Preview-$VERSION-darwin-x86_64.app.tar.gz.sig"; do
+            [[ -s "$name" ]] || { echo "::error::Missing $name."; exit 1; }
+          done
+          rm source-*.txt
+          sha256sum ./*.dmg ./*.tar.gz | sed 's# \./# #' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Assemble latest.json
+        working-directory: assets
+        run: |
+          base="https://github.com/$GH_REPO/releases/download/desktop-preview-v$VERSION"
+          arm="Eluu-Desktop-Preview-$VERSION-darwin-aarch64.app.tar.gz"
+          intel="Eluu-Desktop-Preview-$VERSION-darwin-x86_64.app.tar.gz"
+          jq -n --arg version "$VERSION" \
+            --arg arm_url "$base/$arm" --rawfile arm_sig "$arm.sig" \
+            --arg intel_url "$base/$intel" --rawfile intel_sig "$intel.sig" \
+            '{version: $version, platforms: {
+               "darwin-aarch64": {url: $arm_url, signature: $arm_sig},
+               "darwin-x86_64": {url: $intel_url, signature: $intel_sig}}}' > "$RUNNER_TEMP/latest.json"
+          jq . "$RUNNER_TEMP/latest.json"
+
+      - name: Draft desktop-preview-v${{ inputs.version }}
+        working-directory: assets
+        run: |
+          tag="desktop-preview-v$VERSION"
+          releases_for() {
+            gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+              --jq ".[] | select(.tag_name == \"$1\") | {id, draft}" | jq -s .
+          }
+          [[ "$(releases_for "$tag" | jq length)" == 0 ]] ||
+            { echo "::error::A release for $tag already exists (perhaps a draft). Releases are never replaced."; exit 1; }
+          notes="Eluu Desktop Preview $VERSION for macOS 14 or later (Apple Silicon and Intel), from eluu-devices ${SOURCE_SHA:0:12}.
+
+          Draft: run the final acceptance checks in eluu-desktop/RELEASE.md before publishing. Keep it a pre-release, never Latest: the Eluu AI app updates from releases/latest. Publish this release before $FEED_TAG."
+          # --latest=false: the Eluu AI app's Sparkle feed is releases/latest/download/appcast.xml.
+          gh release create "$tag" --draft --prerelease --latest=false \
+            --title "Eluu Desktop Preview $VERSION" --notes "$notes" \
+            ./*.dmg ./*.tar.gz ./*.sig SHA256SUMS.txt
+          echo "Drafted $tag."
+
+      - name: Draft or update ${{ env.FEED_TAG }}
+        run: |
+          feeds=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"$FEED_TAG\") | {id, draft}" | jq -s .)
+          count=$(jq length <<< "$feeds")
+          if [[ "$count" == 0 ]]; then
+            gh release create "$FEED_TAG" --draft --prerelease --latest=false \
+              --title "Eluu Desktop Preview update feed" \
+              --notes "The Eluu Desktop Preview update manifest. Publish only after the desktop-preview-v release it points to." \
+              "$RUNNER_TEMP/latest.json"
+            echo "Drafted $FEED_TAG with latest.json for $VERSION."
+          elif [[ "$count" == 1 && "$(jq '.[0].draft' <<< "$feeds")" == true ]]; then
+            gh release upload "$FEED_TAG" "$RUNNER_TEMP/latest.json" --clobber
+            echo "Updated the draft $FEED_TAG with latest.json for $VERSION."
+          elif [[ "$count" == 1 ]]; then
+            # Replacing a published feed's manifest would offer a version whose release is
+            # still a draft. Keep it alongside the draft instead.
+            gh release upload "desktop-preview-v$VERSION" "$RUNNER_TEMP/latest.json"
+            echo "::warning::$FEED_TAG is published, so it was left unchanged. latest.json is attached to the draft desktop-preview-v$VERSION: after publishing that release, copy it to $FEED_TAG with gh release upload $FEED_TAG latest.json --clobber."
+          else
+            echo "::error::More than one release uses $FEED_TAG."; exit 1
+          fi
