@@ -84,7 +84,7 @@ jobs:
         with:
           repository: Ive-Everywhere/eluu-devices
           ref: ${{ inputs.ref }}
-          ssh-key: ${{ secrets.ELUU_DEVICES_DEPLOY_KEY }}
+          token: ${{ secrets.ELUU_DEVICES_TOKEN }}
           persist-credentials: false
           path: src
 
